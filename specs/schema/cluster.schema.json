@@ -1,0 +1,74 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://playce.invalid/superbuildtiger/cluster.schema.json",
+  "title": "SuperBuildTiger normalized cluster plan v0.8 (starter)",
+  "type": "object",
+  "required": ["schema_version", "customer", "project", "site", "service", "bastion", "cluster"],
+  "properties": {
+    "schema_version": {"const": "0.8"},
+    "customer": {"$ref": "#/$defs/identified"},
+    "project": {"$ref": "#/$defs/identified"},
+    "site": {"$ref": "#/$defs/identified"},
+    "service": {"$ref": "#/$defs/identified"},
+    "bastion": {
+      "type": "object", "required": ["id", "customer_id"],
+      "properties": {
+        "id": {"type": "string", "minLength": 1},
+        "customer_id": {"type": "string", "minLength": 1},
+        "site_id": {"type": "string"},
+        "host": {"type": ["string", "null"]},
+        "nfs_validation": {"type": "boolean"},
+        "nfs_export": {"type": "string"},
+        "nfs_pvc_gib": {"type": "integer", "minimum": 1}
+      }
+    },
+    "cluster": {
+      "type": "object", "required": ["id", "engine", "os", "arch", "nodes", "networks", "addons"],
+      "properties": {
+        "id": {"type": "string", "minLength": 1},
+        "engine": {"enum": ["kubespray", "kubeadm", "capi"]},
+        "mode": {"enum": ["airgap", "online"]},
+        "os": {"type": "string", "minLength": 1},
+        "os_release": {"type": "string"},
+        "arch": {"enum": ["amd64", "arm64"]},
+        "kubernetes_version": {"type": "string"},
+        "bastion_id": {"type": "string"},
+        "api_endpoint": {"type": ["string", "null"]},
+        "gateway_endpoint": {"type": ["string", "null"]},
+        "nodes": {
+          "type": "object", "required": ["control_plane", "workers"],
+          "properties": {
+            "control_plane": {"type": "integer", "minimum": 1},
+            "workers": {"type": "integer", "minimum": 0},
+            "network": {"type": "integer", "minimum": 0},
+            "infra": {"type": "integer", "minimum": 0}
+          }
+        },
+        "networks": {"type": "array", "items": {"$ref": "#/$defs/network"}},
+        "addons": {"type": "array", "items": {"type": "string"}}
+      }
+    }
+  },
+  "$defs": {
+    "identified": {"type": "object", "required": ["id", "name"], "properties": {"id": {"type": "string", "minLength": 1}, "name": {"type": "string", "minLength": 1}}},
+    "network": {
+      "type": "object", "required": ["id", "purpose", "vlan_mode", "attachments"],
+      "properties": {
+        "id": {"type": "string", "minLength": 1},
+        "purpose": {"type": "string"},
+        "vlan_mode": {"enum": ["tagged", "untagged"]},
+        "vlan_id": {"type": ["integer", "null"], "minimum": 1, "maximum": 4094},
+        "subnet": {"type": "string"},
+        "gateway": {"type": ["string", "null"]},
+        "mtu": {"type": "integer", "minimum": 576},
+        "attachments": {"type": "array", "items": {"type": "object", "properties": {
+          "node_id": {"type": "string"}, "interface": {"type": "string"},
+          "bond": {"type": ["string", "null"]},
+          "vlan_interface": {"type": ["string", "null"]},
+          "switch": {"type": "string"}, "port": {"type": "string"},
+          "ip_cidr": {"type": "string"}
+        }}}
+      }
+    }
+  }
+}

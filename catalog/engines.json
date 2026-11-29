@@ -1,0 +1,8 @@
+{
+  "notice": "Example only. Populate exact tested versions and OS support from pinned upstream releases.",
+  "engines": [
+    {"id": "kubespray", "priority": 1, "runtime_support": "future", "display": "Kubespray", "adapter": "kubespray"},
+    {"id": "kubeadm", "priority": 2, "runtime_support": "future", "display": "kubeadm", "adapter": "kubeadm"},
+    {"id": "capi", "priority": 3, "runtime_support": "future_cmp", "display": "Cluster API (CMP)", "adapter": "capi"}
+  ]
+}

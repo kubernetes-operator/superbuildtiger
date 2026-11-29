@@ -1,0 +1,10 @@
+{
+  "notice": "Categories not verified packages. All versions and image digests TBD.",
+  "addons": [
+    {"id": "metrics-server", "default": true, "installation": "helm-profile", "verified": false},
+    {"id": "monitoring", "default": true, "installation": "helm-profile", "components": ["Prometheus", "Grafana", "Alertmanager"], "verified": false},
+    {"id": "cni", "default": true, "installation": "engine-specific"},
+    {"id": "csi", "default": false, "installation": "engine-profile-or-helm"},
+    {"id": "gateway", "default": false, "installation": "engine-profile-or-helm"}
+  ]
+}

@@ -1,0 +1,18 @@
+{
+  "schema_version": "0.8",
+  "mode": "upgrade-unknown",
+  "warning": "assessment result must be collected and human-reviewed before building upgrade bundle",
+  "required": [
+    "current_kubernetes_version",
+    "engine_evidence",
+    "os_kernel",
+    "runtime",
+    "cni",
+    "csi",
+    "addons",
+    "cert_expiry",
+    "kubeconfig_context",
+    "target_version",
+    "backup_strategy"
+  ]
+}

@@ -1,0 +1,131 @@
+{
+  "schema_version": "0.8",
+  "customer": {
+    "id": "CUST-0001",
+    "name": "고객사 A"
+  },
+  "project": {
+    "id": "PRJ-2027-001",
+    "name": "차세대 인프라 구축",
+    "build_year": 2027
+  },
+  "site": {
+    "id": "SITE-A",
+    "name": "판교 IDC"
+  },
+  "service": {
+    "id": "SVC-PROD",
+    "name": "결제 서비스"
+  },
+  "bastion": {
+    "id": "BST-A",
+    "customer_id": "CUST-0001",
+    "site_id": "SITE-A",
+    "host": null,
+    "nfs_validation": true,
+    "nfs_export": "/playcecloud/data/nfsshare",
+    "nfs_pvc_gib": 5
+  },
+  "cluster": {
+    "id": "prod-a",
+    "context": "acme-prod-a",
+    "bastion_id": "BST-A",
+    "engine": "kubespray",
+    "mode": "airgap",
+    "os": "Ubuntu",
+    "os_release": "24.04",
+    "arch": "amd64",
+    "kubernetes_version": "",
+    "api_endpoint": null,
+    "gateway_endpoint": null,
+    "cni": "cilium",
+    "csi": "unknown",
+    "nodes": {
+      "control_plane": 3,
+      "workers": 2,
+      "network": 0,
+      "infra": 0
+    },
+    "networks": [
+      {
+        "id": "management",
+        "purpose": "management",
+        "vlan_mode": "tagged",
+        "vlan_id": 110,
+        "subnet": "10.10.10.0/24",
+        "gateway": "10.10.10.1",
+        "mtu": 1500,
+        "attachments": [
+          {
+            "node_id": "cp-01",
+            "interface": "ens192",
+            "bond": null,
+            "vlan_interface": "ens192.110",
+            "switch": "TOR-01",
+            "port": "Eth1/1",
+            "ip_cidr": "10.10.10.11/24"
+          }
+        ]
+      },
+      {
+        "id": "api",
+        "purpose": "kubernetes-api",
+        "vlan_mode": "tagged",
+        "vlan_id": 120,
+        "subnet": "10.10.20.0/24",
+        "gateway": "10.10.20.1",
+        "mtu": 1500,
+        "attachments": [
+          {
+            "node_id": "cp-01",
+            "interface": "ens224",
+            "bond": null,
+            "vlan_interface": "ens224.120",
+            "switch": "TOR-02",
+            "port": "Eth1/9",
+            "ip_cidr": "10.10.20.11/24"
+          }
+        ]
+      },
+      {
+        "id": "external",
+        "purpose": "external-service",
+        "vlan_mode": "untagged",
+        "vlan_id": null,
+        "subnet": "172.16.10.0/24",
+        "gateway": "172.16.10.1",
+        "mtu": 1500,
+        "attachments": []
+      },
+      {
+        "id": "backup",
+        "purpose": "backup",
+        "vlan_mode": "tagged",
+        "vlan_id": 150,
+        "subnet": "10.10.50.0/24",
+        "gateway": "10.10.50.1",
+        "mtu": 1500,
+        "attachments": []
+      }
+    ],
+    "addons": [
+      "metrics-server",
+      "monitoring"
+    ],
+    "validation": {
+      "profile": "standard-plus-max-performance",
+      "max_test_approval_required": true,
+      "storage_source": "bastion-nfs-validation-only"
+    },
+    "certificates": {
+      "policy": "expiry-watch-and-approved-renewal"
+    },
+    "os_baseline": {
+      "owner": "installer",
+      "profile": "production"
+    },
+    "registry": {
+      "status": "to-be-selected"
+    }
+  }
+}

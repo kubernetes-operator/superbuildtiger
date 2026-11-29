@@ -1,0 +1,5 @@
+{
+  "purposes": ["management", "kubernetes-api", "external-service", "internal-service", "data", "backup", "custom"],
+  "vlan_modes": ["tagged", "untagged"],
+  "note": "Physical NIC, bond, VLAN and node IP are independent inputs. Physical switch and port are optional during draft. Bastion NIC is not requested."
+}

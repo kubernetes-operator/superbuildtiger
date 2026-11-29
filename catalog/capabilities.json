@@ -1,0 +1,7 @@
+{
+  "catalog_schema": "capabilities/v0.8",
+  "release_pinned": false,
+  "playce_verified_matrix": [],
+  "upstream_os_support": [],
+  "notice": "EMPTY because no OS/engine/arch combinations were certified. Do not use this as proof of support or as an installation allowlist. Build a tested release-specific catalog in M2."
+}

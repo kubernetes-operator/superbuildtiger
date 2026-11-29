@@ -1,0 +1,28 @@
+ID,Requirement,DesignDoc,AcceptanceTest,Phase
+PR-001,Compact Wizard + focused input,04-ux-and-build-workflow.md,AT-001,M0
+PR-002,Installer generation CTA after Step 12,04-ux-and-build-workflow.md,AT-001,M0
+PR-003,Builder plan and verified bundle readiness,05-release-and-airgap.md,AT-020,M1/M2
+PR-004,Three engine adapters,02-system-architecture.md,AT-012,M2/M5
+PR-005,Release-pinned OS catalog,05-release-and-airgap.md,AT-009,M2
+PR-006,Bastion or CP1 Runner,02-system-architecture.md,AT-014,M2
+PR-007,HA Single Network Infra nodes,01-product-requirements.md,AT-007/M08,M2
+PR-008,Air-gap selective dependency resolution,05-release-and-airgap.md,AT-009,M2
+PR-009,Customer/project/site/service/cluster hierarchy,03-data-model.md,AT-004,M1
+PR-010,Shared Bastion,03-data-model.md,AT-003,M1
+PR-011,Multiple physical network NIC/VLAN attachments,03-data-model.md,AT-005,M1
+PR-012,Helm Add-ons through Monitoring,01-product-requirements.md,AT-009,M3
+PR-013,OS Baseline reproducibility,06-security-and-safety.md,AT-013,M2
+PR-014,HA VIP/Gateway IP timing,04-ux-and-build-workflow.md,AT-006,M1/M2
+PR-015,Functional/performance validation,07-acceptance-tests.md,AT-015,M3
+PR-016,Unknown CSI/Bastion test NFS,05-release-and-airgap.md,AT-010,M3
+PR-017,Multi-cluster contexts,03-data-model.md,AT-014,M3
+PR-018,Certificate expiry/rotation,09-open-decisions.md,AT-019,M3
+PR-019,Known customer upgrades,01-product-requirements.md,AT-011,M4
+PR-020,Unknown customer upgrade discovery,04-ux-and-build-workflow.md,AT-011,M4
+PR-021,Five cluster-centered diagrams,10-ui-topology.md,AT-017,M3
+PR-022,Git tag/external OCI/File Repo,05-release-and-airgap.md,AT-009,M2
+PR-023,Planned/applied/observed+config diff,03-data-model.md,AT-018,M1/M3
+PR-024,Airgap UI and TUI,04-ux-and-build-workflow.md,AT-009,M2
+PR-025,CP OOM/resource tuning,05-release-and-airgap.md,AT-015,M3
+PR-026,Retry/resume/audit,06-security-and-safety.md,AT-014,M2/M3
+PR-027,Guide App handoff,10-ui-topology.md,AT-017,M3
