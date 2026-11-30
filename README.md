@@ -41,7 +41,8 @@ PYTHONPATH=src python3 -m superbuildtiger.cli build-plan \
 # 1) Create the first account yourself (interactive prompt; the password is never passed on the command line)
 PYTHONPATH=src python3 -m superbuildtiger.cli user add <username> --role admin --users-file var/auth/users.json
 # 2) Run the loopback-only server
-PYTHONPATH=src python3 -m superbuildtiger.cli serve --port 8765 --db out/superbuildtiger-dev.sqlite3 --users-file var/auth/users.json
+PYTHONPATH=src python3 -m superbuildtiger.cli serve --port 8765 --db out/superbuildtiger-dev.sqlite3 --users-file var/auth/users.json \
+  --assets-dir var/assets --bundles-dir out/bundles
 # or: make serve
 # UI:      http://127.0.0.1:8765/            (login → server-authoritative workspace)
 # OpenAPI: http://127.0.0.1:8765/openapi.json
@@ -52,11 +53,12 @@ PYTHONPATH=src python3 -m superbuildtiger.cli serve --port 8765 --db out/superbu
 - **Authorization**: `admin` sees every customer; `user` sees only granted customers (`owner`/`editor`/`viewer`).
 - **Server is the source of truth**: after login the UI loads the server workspace (server IDs) and autosaves edits as immutable draft revisions. Conflicting edits get `409` plus a choice: reload or save as a new revision. Browser-only designs can be migrated on first login.
 - **Kubespray releases**: `catalog/kubespray-releases.json`. The default pin is latest-1 (`v2.31.0`), and the retained lines are latest..latest-5 (`v2.32.0` … `v2.27.1`). See `docs/adr/0005-kubespray-release-policy.md`.
-- **Output**: `Installer 생성` produces a **Build Plan** only (`PLAN_ONLY_NOT_READY_FOR_INSTALL` or `BLOCKED`, `bundle_installable=false`), not a verified Air-gap bundle.
+- **Installable bundle (Sprint 02, ADR 0006)**: in `Installer 생성`, enter the target nodes (name/IP/role), SSH user and Bastion address, run the readiness check, approve the not-yet-Playce-verified release, and generate. You get a `.tar` (air-gap, offline assets included) or `.tar.gz` (online) to download, or copy from the shown server path, then run at the site: `./install.sh verify` → `SSH_KEY=… ./install.sh all` (preflight → repo → Kubespray `cluster.yml`). The server never runs it. Air-gap needs an asset set: run `scripts/fetch-kubespray-assets.sh --release v2.31.0` (or `make assets RELEASE=v2.31.0`) on an internet-connected build host and copy the result into `var/assets`; `superbuildtiger assets list` verifies the checksums.
+- **Build Plan**: still available as a review document (`PLAN_ONLY_NOT_READY_FOR_INSTALL` / `BLOCKED`).
 - The server binds to loopback only (plain HTTP, no TLS yet). The SQLite store is **not encrypted** (backlog). Opened as a static file, the mockup still runs offline in simulation mode.
 - API reference: `docs/11-api-contract.md` §0. Sprint log and backlog: `docs/15-dev-log-sprint-01.md`. Browser E2E: `NODE_PATH=<node_modules with playwright> bash scripts/run_e2e.sh`.
 
-`build-plan` creates **metadata only**. It does not download images or produce a ready-to-install offline bundle. CLI stubs deliberately reject an actual `install` operation; see `docs/06-security-and-safety.md`.
+`build-plan` creates **metadata only**. It does not download images or produce a ready-to-install offline bundle. The server/CLI never install anything themselves (the bundle's `install.sh` is run by the operator at the site); see `docs/06-security-and-safety.md`.
 
 ## Documentation navigation
 
@@ -77,7 +79,7 @@ PYTHONPATH=src python3 -m superbuildtiger.cli serve --port 8765 --db out/superbu
 
 ## Repository structure
 
-- `mockups/` browser interactive v0.8 prototype. Opened statically, Installer generation is a simulation; served by `cli serve`, it produces a PLAN-ONLY Build Plan through the local API.
+- `mockups/` browser interactive v0.8 prototype. Opened statically, Installer generation is a simulation; served by `cli serve`, it produces Build Plans and installable Kubespray bundles through the local API.
 - `src/superbuildtiger/` Python standard-library prototype: validation, build-plan generation, SQLite store (`db.py`, `store.py`), capability interface, v0.8 converter and loopback-only API (`api.py`).
 - `specs/` normalized example configurations and JSON Schema.
 - `catalog/` declarative sample engine/network/add-on categories. **No version has been certified by Playce yet**.

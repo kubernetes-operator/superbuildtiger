@@ -61,6 +61,11 @@ def main(argv=None):
     sv.add_argument("--port", type=int, default=8765)
     sv.add_argument("--db", default="out/superbuildtiger-dev.sqlite3", help="SQLite path (planning metadata only)")
     sv.add_argument("--users-file", default=DEFAULT_USERS_FILE, help="Password file (JSON, chmod 600)")
+    sv.add_argument("--assets-dir", default="var/assets", help="Offline asset store (from scripts/fetch-kubespray-assets.sh)")
+    sv.add_argument("--bundles-dir", default="out/bundles", help="Where generated installer bundles are written")
+    a = sub.add_parser("assets", help="List / verify offline asset sets (read-only; never downloads)")
+    a.add_argument("action", choices=["list"])
+    a.add_argument("--assets-dir", default="var/assets")
     u = sub.add_parser("user", help="Manage password-file accounts (interactive password prompt)")
     usub = u.add_subparsers(dest="user_cmd", required=True)
     for name in ("add", "passwd", "disable", "enable", "list"):
@@ -73,7 +78,7 @@ def main(argv=None):
         if name == "add":
             x.add_argument("--role", choices=["admin", "user"], default="user")
             x.add_argument("--can-create-customers", action="store_true")
-    sub.add_parser("install", help="DISABLED: intentionally no real install in scaffold")
+    sub.add_parser("install", help="DISABLED here: installs run at the site via the bundle's install.sh")
     sub.add_parser("upgrade", help="DISABLED: intentionally no real upgrade in scaffold")
     args = parser.parse_args(argv)
     if args.command in {"install", "upgrade"}:
@@ -82,10 +87,21 @@ def main(argv=None):
     if args.command == "serve":
         from .api import serve
         Path(args.db).parent.mkdir(parents=True, exist_ok=True)
-        serve(args.db, args.users_file, args.host, args.port)
+        serve(args.db, args.users_file, args.host, args.port, args.assets_dir, args.bundles_dir)
         return 0
     if args.command == "user":
         return user_command(args)
+    if args.command == "assets":
+        from .assets import AssetStore
+        d = AssetStore(args.assets_dir).describe()
+        if not d["sets"]:
+            print(f"No asset sets under {args.assets_dir}. Run scripts/fetch-kubespray-assets.sh on an internet-connected host.")
+        for st in d["sets"]:
+            gib = st["total_size"] / 1024 ** 3
+            print(f"{st['engine']} {st['release']} {st['arch']} k8s {st['kubernetes_version']}: "
+                  f"{'VERIFIED' if st['verified'] else 'INVALID'} · {len(st['files'])} files · {gib:.2f} GiB"
+                  + ("" if st["verified"] else " · " + "; ".join(st["problems"])))
+        return 0 if all(st["verified"] for st in d["sets"]) else 3
     try:
         spec = json.loads(args.spec.read_text(encoding="utf-8"))
         if args.command == "validate":

@@ -58,7 +58,7 @@ def openapi_document() -> dict:
         "info": {
             "title": "SuperBuildTiger local planning API",
             "version": __version__,
-            "description": "Loopback-only development API. PLAN ONLY: no installable bundle, no live execution. "
+            "description": "Loopback-only API. Build plans, and installable Kubespray bundles generated from verified offline assets (the server never executes them). "
                            "Password-file login with HttpOnly session cookie (sbt_session).",
         },
         "servers": [{"url": "http://127.0.0.1:8765"}],
@@ -98,6 +98,12 @@ def openapi_document() -> dict:
             "/v1/build-plans": {"post": op("Validate confirmed draft -> PLAN_ONLY job", "build-plans", "BuildPlanCreate", "202")},
             "/v1/build-plans/{jobId}": {"get": op("Job state, blockers, required assets", "build-plans")},
             "/v1/build-plans/{jobId}/download": {"get": op("Download plan JSON (not installable)", "build-plans")},
+            "/v1/assets": {"get": op("Offline asset sets in the asset store with SHA-256 verification", "bundles")},
+            "/v1/clusters/{clusterId}/bundle-readiness": {"get": op("Installable bundle readiness checks (?mode=airgap|online)", "bundles")},
+            "/v1/clusters/{clusterId}/bundles": {"get": op("Bundles generated for cluster", "bundles")},
+            "/v1/bundles": {"post": op("Generate installable Kubespray bundle (409 BUNDLE_NOT_READY with failing checks)", "bundles", "BundleCreate", "201")},
+            "/v1/bundles/{bundleId}": {"get": op("Bundle state, sha256, server path", "bundles")},
+            "/v1/bundles/{bundleId}/download": {"get": op("Download bundle archive (tar / tar.gz)", "bundles")},
         },
         "components": {"schemas": {
             "CustomerCreate": {"type": "object", "required": ["code", "name"],
@@ -125,6 +131,9 @@ def openapi_document() -> dict:
                 "format": {"enum": ["mockup-v0.8"]}, "mockup_spec": obj,
                 "ui_state": {"type": "object", "properties": {"done": {"type": "array", "items": {"type": "integer"}}, "step": {"type": "integer"}}}}},
             "MockupImport": {"type": "object", "properties": {"customer": obj, "bastion": obj, "spec": obj, "cluster_id": {"type": "string"}}},
+            "BundleCreate": {"type": "object", "required": ["cluster_id"], "properties": {
+                "cluster_id": {"type": "string"}, "spec_revision": {"type": "integer"},
+                "mode": {"enum": ["airgap", "online"]}, "accept_unverified_release": {"type": "boolean"}}},
             "BuildPlanCreate": {"type": "object", "required": ["cluster_id"], "properties": {
                 "cluster_id": {"type": "string"}, "spec_revision": {"type": "integer"},
                 "operation": {"enum": ["install"]}, "bundle_mode": {"enum": ["selected", "full"]},
@@ -240,10 +249,10 @@ class ApiHandler(BaseHTTPRequestHandler):
     def healthz(self, p, body):
         return self._send(200, {
             "status": "ok", "service": "superbuildtiger-local-api", "version": __version__,
-            "mode": "PLAN_ONLY", "bind": "loopback-only",
+            "mode": "PLAN_AND_BUNDLE", "bind": "loopback-only",
             "auth": "password-file" if self.auth else "injected-provider",
             "authenticated": p is not None,
-            "live_operations": "disabled (no ssh/kubectl/helm/ansible/download)",
+            "live_operations": "disabled on this server (bundles are executed by the operator at the site)",
         })
 
     @route("POST", r"/v1/auth/login", public=True)
@@ -426,6 +435,53 @@ class ApiHandler(BaseHTTPRequestHandler):
         return self._send(200, None, raw=raw, headers={
             "Content-Disposition": f'attachment; filename="playce-build-plan-{jid}-PLAN-ONLY.json"'})
 
+    # ------------------------------------------------------- installer bundles (ADR 0006)
+    def _send_file(self, path: Path, filename: str, ctype: str):
+        size = path.stat().st_size
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(size))
+        self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.end_headers()
+        if self.command == "HEAD":
+            return
+        with open(path, "rb") as f:
+            while chunk := f.read(1024 * 1024):
+                self.wfile.write(chunk)
+
+    @route("GET", r"/v1/assets")
+    def list_assets(self, p, body):
+        return self._send(200, self.store.list_assets(p))
+
+    @route("GET", r"/v1/clusters/([A-Za-z0-9-]+)/bundle-readiness")
+    def bundle_readiness(self, p, body, cid):
+        rev = self.query.get("revision", [None])[0]
+        if rev is not None and not rev.isdigit():
+            raise Invalid("revision must be integer")
+        mode = self.query.get("mode", [None])[0]
+        return self._send(200, self.store.bundle_readiness(p, cid, int(rev) if rev else None, mode))
+
+    @route("GET", r"/v1/clusters/([A-Za-z0-9-]+)/bundles")
+    def list_bundles(self, p, body, cid):
+        return self._send(200, {"items": self.store.list_bundles(p, cid)})
+
+    @route("POST", r"/v1/bundles")
+    def create_bundle(self, p, body):
+        b = self.store.create_bundle(p, body)
+        return self._send(201 if b["state"] == "READY" else 500, b, headers={"Location": b["links"]["self"]})
+
+    @route("GET", r"/v1/bundles/([A-Za-z0-9-]+)")
+    def get_bundle(self, p, body, bid):
+        return self._send(200, self.store.get_bundle(p, bid))
+
+    @route("GET", r"/v1/bundles/([A-Za-z0-9-]+)/download")
+    def download_bundle(self, p, body, bid):
+        path, filename = self.store.bundle_file(p, bid)
+        ctype = "application/gzip" if filename.endswith(".gz") else "application/x-tar"
+        return self._send_file(path, filename, ctype)
+
 
 def make_server(store: Store, host: str = "127.0.0.1", port: int = 8765,
                 provider: ProviderFn | None = None, auth: PasswordFileAuth | None = None,
@@ -443,7 +499,8 @@ def make_server(store: Store, host: str = "127.0.0.1", port: int = 8765,
     return server
 
 
-def serve(db_path: str, users_file: str, host: str = "127.0.0.1", port: int = 8765) -> None:
+def serve(db_path: str, users_file: str, host: str = "127.0.0.1", port: int = 8765,
+          assets_dir: str = "var/assets", bundles_dir: str = "out/bundles") -> None:
     from .auth import UsersFile
     from .db import connect
     if host not in LOOPBACK_HOSTS:
@@ -459,13 +516,15 @@ def serve(db_path: str, users_file: str, host: str = "127.0.0.1", port: int = 87
         raise SystemExit(str(exc))
     if not users.load()["users"]:
         raise SystemExit(f"{users_file} has no users; run `superbuildtiger user add` first")
-    store = Store(connect(db_path))
+    from .assets import AssetStore
+    store = Store(connect(db_path), assets=AssetStore(assets_dir), bundles_dir=bundles_dir)
     server = make_server(store, host, port, auth=auth)
     real_port = server.server_address[1]
     print(f"SuperBuildTiger local API (PLAN ONLY): http://{host}:{real_port}/healthz", flush=True)
     print(f"Installer UI (v0.8 mockup + API bridge): http://{host}:{real_port}/{MOCKUP_FILE}", flush=True)
     print(f"Database: {db_path} (planning metadata only; no secrets; NOT encrypted)", flush=True)
     print(f"Login: password file {users_file}", flush=True)
+    print(f"Offline assets: {assets_dir} · Bundles: {bundles_dir}", flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

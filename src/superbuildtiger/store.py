@@ -19,6 +19,9 @@ from .capabilities import SUPPORTED, UNSUPPORTED, CapabilityCatalog
 from .importers import MOCKUP_FORMAT, find_secret_like_keys, from_mockup_v08
 from .planner import README_TEXT, make_plan, stable_json
 from .releases import EngineReleaseCatalog
+from .assets import AssetStore
+from . import bundle as bundle_mod
+from pathlib import Path
 from .validation import ALLOWED_ENGINES, ALLOWED_VLAN, validate
 
 PLAN_ONLY_STATE = "PLAN_ONLY_NOT_READY_FOR_INSTALL"
@@ -104,8 +107,11 @@ def _row(r: sqlite3.Row | None) -> dict | None:
 
 class Store:
     def __init__(self, conn: sqlite3.Connection, catalog: CapabilityCatalog | None = None,
-                 releases: dict[str, EngineReleaseCatalog] | None = None):
+                 releases: dict[str, EngineReleaseCatalog] | None = None,
+                 assets: AssetStore | None = None, bundles_dir: str | Path | None = None):
         self.conn = conn
+        self.assets = assets or AssetStore(None)
+        self.bundles_dir = Path(bundles_dir) if bundles_dir else None
         self.catalog = catalog or CapabilityCatalog.load()
         if releases is None:
             ks = EngineReleaseCatalog.load("kubespray")
@@ -863,6 +869,110 @@ class Store:
             "requirements": payload.get("requirements"),
             "approved_spec_snapshot": payload.get("approved_spec_snapshot"),
         }
+
+    # ------------------------------------------------------- installer bundles (ADR 0006)
+    def _bundle_inputs(self, p: Principal, cluster_id: str, revision, mode, accept: bool):
+        self._scoped(p, "clusters", cluster_id, "cluster")
+        if isinstance(revision, str) and revision.upper().startswith("REV-"):
+            revision = int(revision[4:]) if revision[4:].isdigit() else None
+        draft = self.get_draft(p, cluster_id, revision if isinstance(revision, int) else None)
+        design = draft["design"]
+        spec = self.compose_spec(cluster_id, design)
+        rel_cat = self.releases.get(spec["cluster"].get("engine"))
+        line, err, verified = None, "no release catalog for engine", False
+        if rel_cat:
+            res = rel_cat.resolve(design.get("engine_release"))
+            line, err, verified = (res.line if res.ok else None), res.error, bool(rel_cat.data.get("playce_verified"))
+        if mode not in (None, "airgap", "online"):
+            raise Invalid("mode: airgap or online")
+        rd = bundle_mod.check_readiness(spec, design, confirmed=draft["confirmed"], release_line=line,
+                                        release_error=err, playce_verified=verified, assets=self.assets,
+                                        mode=mode, accept_unverified_release=accept)
+        return draft, design, spec, line, rd
+
+    def bundle_readiness(self, p: Principal, cluster_id: str, revision=None, mode=None) -> dict:
+        draft, _, _, line, rd = self._bundle_inputs(p, cluster_id, revision, mode, accept=True)
+        out = rd.as_dict()
+        out.update({"cluster_id": cluster_id, "spec_revision": draft["revision"],
+                    "engine_release": line["tag"] if line else None,
+                    "note": "RELEASE_ACK is evaluated as accepted here; POST /v1/bundles must send accept_unverified_release=true"})
+        return out
+
+    def create_bundle(self, p: Principal, body: dict) -> dict:
+        if not isinstance(body, dict) or not isinstance(body.get("cluster_id"), str):
+            raise Invalid("cluster_id required")
+        if self.bundles_dir is None:
+            raise Invalid("bundle output directory not configured", code="BUNDLES_NOT_CONFIGURED")
+        cluster_id = body["cluster_id"]
+        cl = self._scoped(p, "clusters", cluster_id, "cluster", write=True)
+        accept = body.get("accept_unverified_release") is True
+        draft, design, spec, line, rd = self._bundle_inputs(p, cluster_id, body.get("spec_revision"), body.get("mode"), accept)
+        if not rd.ready:
+            raise Conflict("bundle readiness checks failed", code="BUNDLE_NOT_READY", details=rd.as_dict())
+        bid = "BND-" + uuid.uuid4().hex[:12].upper()
+        state, err, built = "READY", None, None
+        try:
+            built = bundle_mod.build_bundle(bundle_id=bid, spec=spec, design=design, revision=draft["revision"],
+                                            readiness=rd, release_line=line, out_dir=self.bundles_dir / bid,
+                                            created_by=p.id, accept_unverified_release=accept)
+        except (OSError, ValueError, KeyError) as exc:
+            state, err = "FAILED", f"{type(exc).__name__}: {exc}"
+        with self._tx() as conn:
+            conn.execute(
+                "INSERT INTO installer_bundles(id, cluster_id, customer_id, spec_revision, mode, engine, engine_release, kubernetes_version, state, installable, filename, size, sha256, manifest_json, readiness_json, error, unverified_release_accepted, created_by, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (bid, cluster_id, cl["customer_id"], draft["revision"], rd.mode, "kubespray", line["tag"], rd.kubernetes_version,
+                 state, 1 if built else 0, built.filename if built else None, built.size if built else None,
+                 built.sha256 if built else None, json.dumps(built.manifest, ensure_ascii=False) if built else None,
+                 json.dumps(rd.as_dict(), ensure_ascii=False), err, 1 if accept else 0, p.id, _now()))
+            self.audit(p, "bundle_create", "cluster", cluster_id, customer_id=cl["customer_id"], conn=conn,
+                       detail={"bundle_id": bid, "state": state, "mode": rd.mode, "revision": draft["revision"],
+                               "engine_release": line["tag"], "unverified_release_accepted": accept})
+        return self.get_bundle(p, bid)
+
+    def _bundle_row(self, p: Principal, bid: str) -> dict:
+        b = _row(self._q1("SELECT * FROM installer_bundles WHERE id=?", (bid,)))
+        if b is None or not self._granted(p, b["customer_id"]):
+            raise NotFound("bundle not found")
+        return b
+
+    def _bundle_view(self, b: dict) -> dict:
+        manifest = json.loads(b["manifest_json"]) if b["manifest_json"] else None
+        path = (self.bundles_dir / b["id"] / b["filename"]) if (self.bundles_dir and b["filename"]) else None
+        return {
+            "bundle_id": b["id"], "cluster_id": b["cluster_id"], "customer_id": b["customer_id"],
+            "spec_revision": b["spec_revision"], "mode": b["mode"], "engine": b["engine"],
+            "engine_release": b["engine_release"], "kubernetes_version": b["kubernetes_version"],
+            "state": b["state"], "installable": bool(b["installable"]), "filename": b["filename"],
+            "size": b["size"], "sha256": b["sha256"], "error": b["error"],
+            "unverified_release_accepted": bool(b["unverified_release_accepted"]),
+            "server_path": str(path.resolve()) if path else None,
+            "file_present": bool(path and path.is_file()),
+            "warnings": (manifest or {}).get("warnings", []),
+            "nodes": (manifest or {}).get("nodes", []),
+            "created_by": b["created_by"], "created_at": b["created_at"],
+            "links": {"self": f"/v1/bundles/{b['id']}", "download": f"/v1/bundles/{b['id']}/download"},
+        }
+
+    def get_bundle(self, p: Principal, bid: str) -> dict:
+        return self._bundle_view(self._bundle_row(p, bid))
+
+    def list_bundles(self, p: Principal, cluster_id: str) -> list[dict]:
+        self._scoped(p, "clusters", cluster_id, "cluster")
+        return [self._bundle_view(dict(r)) for r in
+                self._q("SELECT * FROM installer_bundles WHERE cluster_id=? ORDER BY created_at DESC", (cluster_id,))]
+
+    def bundle_file(self, p: Principal, bid: str) -> tuple[Path, str]:
+        b = self._bundle_row(p, bid)
+        if b["state"] != "READY" or not b["filename"] or self.bundles_dir is None:
+            raise NotFound("bundle file not available")
+        path = (self.bundles_dir / bid / b["filename"]).resolve()
+        if self.bundles_dir.resolve() not in path.parents or not path.is_file():
+            raise NotFound("bundle file missing on server", code="BUNDLE_FILE_MISSING")
+        self.audit(p, "download", "bundle", bid, customer_id=b["customer_id"])
+        return path, b["filename"]
+
+    def list_assets(self, p: Principal) -> dict:
+        return self.assets.describe()
 
     def list_audit(self, p: Principal, customer_id: str, limit: int = 100) -> list[dict]:
         self._require_customer(p, customer_id)

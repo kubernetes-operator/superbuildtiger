@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "superbuildtiger"
 version = "0.0.9"
-description = "Planning-only development scaffold for Playce Kube Installer"
+description = "Playce Kube Installer: design, build plan and installable Kubespray bundle generator"
 requires-python = ">=3.10"
 dependencies = []
 
@@ -14,3 +14,6 @@ superbuildtiger = "superbuildtiger.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+superbuildtiger = ["bundle_templates/*"]

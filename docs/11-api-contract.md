@@ -1,6 +1,6 @@
 # 11. API contracts
 
-> **Sprint 01 status (v0.0.9):** a subset is implemented as a **loopback-only development server** (`PYTHONPATH=src python3 -m superbuildtiger.cli serve`). See §0. Everything else in §1–§3 remains a proposed contract for the future authenticated backend. Do not expose these endpoints without server-side authentication/RBAC and audit.
+> **Status:** Sprint 01 + Sprint 02 (installable Kubespray bundles, §0.1). A subset is implemented as a **loopback-only development server** (`PYTHONPATH=src python3 -m superbuildtiger.cli serve`). See §0. Everything else in §1–§3 remains a proposed contract for the future authenticated backend. Do not expose these endpoints without server-side authentication/RBAC and audit.
 
 ## 0. Implemented in Sprint 01 (local development API)
 
@@ -12,7 +12,7 @@ Security model: binds to `127.0.0.1`/`localhost`/`::1` only, because the server 
 
 | Method | Route | Behavior |
 |---|---|---|
-| GET | `/healthz` | Public. Server status, `mode=PLAN_ONLY`, `bind=loopback-only`, `auth`, `authenticated` |
+| GET | `/healthz` | Public. Server status, `mode=PLAN_AND_BUNDLE`, `bind=loopback-only`, `auth`, `authenticated` |
 | POST | `/v1/auth/login` | Public. `{username, password}` → `200` + session cookie; `401 INVALID_CREDENTIALS`, `429 ACCOUNT_LOCKED`, `403 PASSWORD_EXPIRED` |
 | POST | `/v1/auth/logout` | Invalidates the session and clears the cookie |
 | GET | `/v1/auth/session` | Current principal, role, session timeouts |
@@ -37,6 +37,19 @@ Security model: binds to `127.0.0.1`/`localhost`/`::1` only, because the server 
 | POST | `/v1/build-plans` | Validates a **Step-12-confirmed** revision (`409 DRAFT_NOT_CONFIRMED` otherwise). `operation` must be `install` (`OPERATION_NOT_AVAILABLE` otherwise), `dry_run` must be `true` (`LIVE_EXECUTION_REFUSED`). Returns `202` + `Location` |
 | GET | `/v1/build-plans/{jobId}` | `state`, `history`, `errors`, `install_blockers[]`, `capability`, `storage_source`, `required_assets`, `performance_note` |
 | GET | `/v1/build-plans/{jobId}/download` | `Content-Disposition: attachment` JSON with `plan`, `requirements`, `approved_spec_snapshot`; `package_kind=PLAN_ONLY`, `bundle_installable=false` |
+
+### 0.1 Installable bundles (Sprint 02, ADR 0006)
+
+| Method | Route | Behavior |
+|---|---|---|
+| GET | `/v1/assets` | Offline asset sets under `serve --assets-dir` (default `var/assets`) with SHA-256 verification (cached by size+mtime). Read-only; the server never downloads |
+| GET | `/v1/clusters/{clusterId}/bundle-readiness` | `?mode=airgap\|online&revision=N`. Checks: `MODE`, `STEP12_CONFIRMED`, `ENGINE_SUPPORTED` (Kubespray only), `ENGINE_RELEASE`, `RELEASE_ACK`, `KUBERNETES_VERSION`, `INVENTORY` (RFC1123 names, IPs, unique, odd control-plane count, counts match design), `SSH_USER`, `CNI`, CIDRs, `API_ENDPOINT`; air-gap adds `BASTION_HOST` and `OFFLINE_ASSETS` (matching release/arch/K8s set, all checksums valid). Warnings (non-blocking): OS package mirror, deferred add-ons/CSI |
+| POST | `/v1/bundles` | `{cluster_id, spec_revision?, mode?, accept_unverified_release}`. Any failing blocker → `409 BUNDLE_NOT_READY` with the readiness document and **no file written**. Otherwise builds synchronously → `201` `state=READY`, `installable=true`, `sha256`, `server_path`. Editors/owners only |
+| GET | `/v1/clusters/{clusterId}/bundles` | Bundles of the cluster, newest first |
+| GET | `/v1/bundles/{bundleId}` | Bundle record (`state`, `installable`, `filename`, `size`, `sha256`, `server_path`, `warnings`, `nodes`) |
+| GET | `/v1/bundles/{bundleId}/download` | Streams the archive (`.tar` air-gap / `.tar.gz` online), audited |
+
+Bundle contents: `install.sh` (verify / preflight / repo / deploy / all / status / reset), `bundle.env`, `inventory/<cluster>/hosts.yaml` + `group_vars` (k8s-cluster, addons, all, and air-gap `offline.yml` derived from the pinned release's own sample), `nodes.list`, `images.list`, `bundle-manifest.json`, `approved-design.json`, Korean `README.md`, `SHA256SUMS`, and for air-gap `assets/` (Kubespray source, runner image, offline files, cluster images, registry/nginx images). No SSH keys, passwords, kubeconfigs or tokens are included. The DB (`installer_bundles`) only allows `installable=1` together with `state=READY` and a SHA-256.
 
 Sprint 01 job states: `DRAFT → VALIDATING → PLAN_ONLY_NOT_READY_FOR_INSTALL` or `BLOCKED` (validation errors or `UNSUPPORTED` capability). Processing is synchronous inside the request; the state history is still persisted. The database enforces `bundle_installable = 0` and forbids `VERIFIED`/`INSTALLABLE` states with `CHECK` constraints.
 

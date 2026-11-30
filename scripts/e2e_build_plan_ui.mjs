@@ -93,6 +93,34 @@ assert(plan.bundle_installable === false && plan.plan.engine_release.tag === 'v2
 assert(plan.requirements.retention.policy.retained_tags.length === 6, 'retention policy in plan');
 step(`build plan: ${state}, Kubespray v2.30.0 (retained), downloaded ${dl.suggestedFilename()}`);
 
+// 4b. Installable bundle: nodes → readiness → ack → build → download (fixture asset set, nothing executed)
+await page.waitForSelector('#v10-panel');
+await page.selectOption('#v10-mode', 'airgap');
+await page.fill('#v10-ssh', 'playce');
+if (await page.locator('#v10-bastion').isEnabled()) await page.fill('#v10-bastion', '10.0.0.5');
+const nrows = await page.locator('[data-v10-ip]').count();
+assert(nrows === 5, 'node rows prefilled from design (cp3+wk2): ' + nrows);
+for (let i = 0; i < nrows; i++) await page.fill(`[data-v10-ip="${i}"]`, `10.0.0.${11 + i}`);
+await page.click('#v10-check');
+await page.waitForSelector('#v10-ready-state', { timeout: 10000 });
+const ready = await page.locator('#v10-ready-state').innerText();
+assert(ready.startsWith('READY'), 'readiness: ' + ready + ' / ' + await page.locator('#v10-readiness').innerText());
+assert(await page.locator('#v10-ack-row').isVisible(), 'unverified release ack shown');
+await page.check('#v10-ack');
+await page.click('#v10-build');
+await page.waitForSelector('#v10-bundle-state', { timeout: 30000 });
+assert((await page.locator('#v10-bundle-state').innerText()).includes('READY · installable=true'), 'bundle ready');
+await page.locator('#v10-panel').screenshot({ path: `${outDir}/sprint02-bundle.png` });
+const [bdl] = await Promise.all([page.waitForEvent('download'), page.locator('#v10-download').click()]);
+const bfile = `${outDir}/${bdl.suggestedFilename()}`; await bdl.saveAs(bfile);
+assert(/^playce-kube-.*-v2\.30\.0-BND-[A-Z0-9]+\.tar$/.test(bdl.suggestedFilename()), 'bundle filename ' + bdl.suggestedFilename());
+const bsha = (await import('node:crypto')).createHash('sha256').update(fs.readFileSync(bfile)).digest('hex');
+assert((await page.locator('#v10-done, .v10-done').innerText()).includes(bsha), 'downloaded sha256 matches UI');
+assert(await page.locator('#v10-history tbody tr').count() >= 1, 'history row');
+step(`bundle: READY air-gap ${bdl.suggestedFilename()} (sha256 ${bsha.slice(0, 12)}…) downloaded`);
+process.env.E2E_BUNDLE_FILE = bfile;
+fs.writeFileSync(`${outDir}/bundle-path.txt`, bfile);
+
 // 5. Reload: session cookie persists, server state restored (no migration prompt)
 const confirmedRev = (await api('GET', `/v1/clusters/${activeId}/draft`)).body.revision;
 await page.reload({ waitUntil: 'load' });

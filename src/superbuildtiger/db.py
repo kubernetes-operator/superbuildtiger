@@ -162,6 +162,31 @@ ALTER TABLE draft_revisions ADD COLUMN ui_state_json TEXT;
 ALTER TABLE draft_revisions ADD COLUMN source_document_json TEXT;
 CREATE INDEX idx_grants_customer ON principal_grants(customer_id)
 """),
+    (3, "sprint02-installable-bundles", """
+CREATE TABLE installer_bundles (
+    id TEXT PRIMARY KEY,
+    cluster_id TEXT NOT NULL REFERENCES clusters(id),
+    customer_id TEXT NOT NULL REFERENCES customers(id),
+    spec_revision INTEGER NOT NULL,
+    mode TEXT NOT NULL CHECK (mode IN ('airgap', 'online')),
+    engine TEXT NOT NULL,
+    engine_release TEXT NOT NULL,
+    kubernetes_version TEXT,
+    state TEXT NOT NULL CHECK (state IN ('READY', 'FAILED')),
+    installable INTEGER NOT NULL DEFAULT 0 CHECK (installable IN (0, 1)),
+    filename TEXT,
+    size INTEGER,
+    sha256 TEXT,
+    manifest_json TEXT,
+    readiness_json TEXT,
+    error TEXT,
+    unverified_release_accepted INTEGER NOT NULL DEFAULT 0,
+    created_by TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    CHECK (installable = 0 OR (state = 'READY' AND sha256 IS NOT NULL))
+);
+CREATE INDEX idx_bundles_cluster ON installer_bundles(cluster_id, created_at)
+"""),
 ]
 
 

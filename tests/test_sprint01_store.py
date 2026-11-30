@@ -72,9 +72,9 @@ class Base(unittest.TestCase):
 
 class TestMigrations(Base):
     def test_migration_idempotent_and_versioned(self):
-        self.assertEqual(migrate(self.conn), 2)
-        self.assertEqual(migrate(self.conn), 2)
-        self.assertEqual([r[0] for r in self.conn.execute("SELECT version FROM schema_migrations ORDER BY version")], [1, 2])
+        self.assertEqual(migrate(self.conn), 3)
+        self.assertEqual(migrate(self.conn), 3)
+        self.assertEqual([r[0] for r in self.conn.execute("SELECT version FROM schema_migrations ORDER BY version")], [1, 2, 3])
 
     def test_bastion_table_has_no_nic_columns_and_jobs_cannot_be_installable(self):
         cols = {r[1] for r in self.conn.execute("PRAGMA table_info(bastions)")}

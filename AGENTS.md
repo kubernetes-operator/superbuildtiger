@@ -3,8 +3,8 @@
 Read `README.md`, `docs/01-product-requirements.md`, `docs/02-system-architecture.md`, `docs/06-security-and-safety.md`, `docs/07-acceptance-tests.md` before editing implementation.
 
 **Invariants**
-1. Do not perform SSH, `ansible-playbook`, `kubectl apply/delete`, `helm install/upgrade`, `kubeadm`, `clusterctl`, OS modifications, firewall changes, or live downloads unless explicitly building the future reviewed Runner within an isolated test fixture and the task authorizes it. Initial tasks are design/data/UI/tests only.
-2. `Installer 생성` must be visible after Step 12 is confirmed. Separate draft **plan output** from verified offline **installable bundle**; do not label placeholder files installable.
+1. Do not perform SSH, `ansible-playbook`, `kubectl apply/delete`, `helm install/upgrade`, `kubeadm`, `clusterctl`, OS modifications, firewall changes, or live downloads unless explicitly building the future reviewed Runner within an isolated test fixture and the task authorizes it. The server and dev tooling may *generate* installer bundles whose `install.sh` performs these steps, but only the operator runs them at the site (ADR 0006); offline assets come from `scripts/fetch-kubespray-assets.sh`, run by the operator on a build host.
+2. `Installer 생성` must be visible after Step 12 is confirmed. Separate draft **plan output** from verified offline **installable bundle**; do not label placeholder files installable. A bundle is `installable` only when every readiness blocker passes and (air-gap) every asset matches its SHA-256 (ADR 0006).
 3. Kubespray is priority 1, kubeadm priority 2, Cluster API (CMP) priority 3. Keep engine-specific upgrade/patch/scale/recovery procedures independent.
 4. Bastion is a shared Customer/Site management resource. Never assume one Bastion per cluster or require NIC/VLAN configuration for Bastion. Never put Bastion on workload data path. The optional Bastion NFS for *validation* is tagged as non-production.
 5. Model multiple cluster NIC attachments with independent: network purpose, physical interfaces/bond, VLAN mode/ID, IP/CIDR, MTU, switch/port and routing. No slash-separated compound input field.

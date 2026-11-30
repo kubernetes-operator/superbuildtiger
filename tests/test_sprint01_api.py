@@ -88,7 +88,7 @@ class TestHttpApi(ApiCase):
     def test_healthz_and_openapi(self):
         st, body, _ = self.call("GET", "/healthz")
         self.assertEqual(st, 200)
-        self.assertEqual(body["mode"], "PLAN_ONLY")
+        self.assertEqual(body["mode"], "PLAN_AND_BUNDLE")
         self.assertEqual(body["bind"], "loopback-only")
         st, doc, _ = self.call("GET", "/openapi.json")
         self.assertEqual(st, 200)

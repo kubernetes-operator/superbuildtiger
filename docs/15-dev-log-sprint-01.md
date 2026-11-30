@@ -57,7 +57,7 @@
 | P1 | 세션·잠금 상태의 영속화 | 현재 메모리 보관이라 재시작하면 전원 로그아웃되고 잠금도 초기화됨 |
 | P1 | Playce 검증 매트릭스 첫 항목 | 고정 릴리스 v2.31.0 × 대상 OS 조합부터 시작 |
 | P2 | 릴리스 카탈로그 갱신 도구 | 현재는 `gh api`로 조회한 값을 수동 반영. v2.27.1의 K8s 마이너 값 보강 |
-| P2 | 보유 6개 라인의 실제 자산 수집 + 체크섬 검증 (M2) | ADR 0005 |
+| P1 | 보유 6개 라인의 실제 자산 수집 실행 (`scripts/fetch-kubespray-assets.sh`) | 도구는 Sprint 02에서 구현, 실제 수집·반입은 운영자 실행 필요 |
 | P2 | 클러스터/고객 삭제(보관) 흐름 | 지금은 화면에서 지워도 서버에 남음(비파괴) |
 | P2 | Build Plan 비동기 큐, cancel/approve/events | |
 | P3 | wizard의 API-native 화면 재작성 | localStorage를 캐시로만 남기던 것도 완전히 제거 |
@@ -79,3 +79,28 @@
 2. 저장소 암호화 방식과 고객 데이터 보관·삭제 정책 결정.
 3. Kubespray 릴리스 pin과 release-pinned capability 카탈로그의 최초 항목 (Playce 검증 결과 기반).
 4. API-native wizard 전환 범위 결정 (localStorage 원본 → 서버 원본, 서버 → UI 불러오기).
+
+
+## Sprint 02 — 설치 가능한 Kubespray 번들 (2026-11-30, ADR 0006)
+
+- `bundle.py`: 준비 점검(`check_readiness`) → 인벤토리/group_vars/offline.yml/install.sh/README/SHA256SUMS 생성 → tar 패키징.
+- `assets.py`: 오프라인 자산 디렉터리 읽기 + SHA-256 검증(크기·mtime 캐시). 다운로드 없음.
+- `scripts/fetch-kubespray-assets.sh`: 빌드 호스트용 자산 수집(릴리스 tarball commit 검증, runner 이미지, files.list, images.list, registry/nginx).
+- DB v3 `installer_bundles` (installable=1은 READY+sha256일 때만). API: readiness / bundles / download / assets.
+- UI: Installer 생성 화면에 「설치 번들 생성」 패널 (노드 표, SSH 사용자, Bastion, 점검, 승인, 생성, 다운로드, 서버 경로, 이력).
+- 테스트: 단위 86개(신규 14), 브라우저 E2E 9단계(번들 생성·다운로드·현장 `install.sh verify` 포함).
+
+### 아직 검증하지 않은 것 (정직한 한계)
+- 실제 노드에서 `install.sh repo/deploy` end-to-end 실행 — 하드웨어/VM 검증 환경 필요 (Playce 검증 매트릭스 P1).
+- `fetch-kubespray-assets.sh` 실제 실행 (수 GB 다운로드) — 운영자 승인 후 빌드 호스트에서 실행.
+- 노드 OS 패키지 오프라인 미러, CSI/모니터링/Gateway 애드온, 외부 API LB 구성은 번들 범위 밖.
+
+### Sprint 02 이후 백로그
+| 우선 | 항목 | 비고 |
+|---|---|---|
+| P1 | 실제 VM 3+2 노드에서 Air-gap 설치 검증 (v2.31.0, Ubuntu 24.04 / Rocky 9) | 결과를 카탈로그 `playce_verified`에 반영 |
+| P1 | OS 패키지 오프라인 저장소 번들링 (deb/rpm 의존성 폐쇄) | ADR 0004 OS baseline |
+| P2 | 애드온 단계(모니터링·Gateway·CSI) Helm 차트·이미지 번들링 | |
+| P2 | 번들 생성 비동기화 + 진행률, 오래된 번들 정리 | 대용량 자산 시 요청 시간 |
+| P2 | 번들 서명(cosign/minisign) | 현재 SHA-256만 |
+| P3 | kubeadm 엔진 번들 | ADR 0001 |

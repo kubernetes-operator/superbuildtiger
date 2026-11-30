@@ -13,9 +13,20 @@ E2E_USER=e2e-admin
 E2E_PASS=$(python3 -c 'import secrets; print("Aa1!" + secrets.token_urlsafe(18))')
 export E2E_USER E2E_PASS
 printf '%s\n' "$E2E_PASS" | python3 -m superbuildtiger.cli user add "$E2E_USER" --role admin --password-stdin --users-file "$USERS" >/dev/null
-python3 -m superbuildtiger.cli serve --port "$PORT" --db "$OUT/e2e.sqlite3" --users-file "$USERS" > "$OUT/server.log" 2>&1 &
+# Fixture offline asset set (random bytes + real SHA-256; the test fake kubespray tarball carries offline.yml)
+python3 - "$OUT/assets" <<'PY'
+import sys; sys.path.insert(0, "tests")
+from pathlib import Path
+from test_sprint02_bundles import make_asset_set
+make_asset_set(Path(sys.argv[1]), release="v2.30.0", kube="1.34.3")
+PY
+python3 -m superbuildtiger.cli serve --port "$PORT" --db "$OUT/e2e.sqlite3" --users-file "$USERS" \
+  --assets-dir "$OUT/assets" --bundles-dir "$OUT/bundles" > "$OUT/server.log" 2>&1 &
 SRV=$!
 cleanup() { kill "$SRV" 2>/dev/null || true; rm -f "$USERS"; }
 trap cleanup EXIT
 for _ in $(seq 1 30); do curl -fsS "http://127.0.0.1:$PORT/healthz" >/dev/null 2>&1 && break; sleep 0.2; done
 node scripts/e2e_build_plan_ui.mjs "http://127.0.0.1:$PORT" "$OUT"
+# Site-side check of the downloaded bundle: extract and run `install.sh verify` (checksums only, no changes)
+B=$(cat "$OUT/bundle-path.txt"); mkdir -p "$OUT/site" && tar -xf "$B" -C "$OUT/site"
+(cd "$OUT"/site/playce-kube-* && bash install.sh verify)
