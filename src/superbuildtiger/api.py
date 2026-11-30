@@ -20,12 +20,18 @@ from urllib.parse import parse_qs, urlsplit
 from . import __version__
 from .auth import AuthError, PasswordFileAuth, ProviderFn
 from .releases import EngineReleaseCatalog
+from .builder import BuilderService
 from .store import ApiError, Invalid, NotFound, Store
 
 LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
 MAX_BODY = 1_000_000
 MOCKUP_DIR = Path(__file__).resolve().parents[2] / "mockups"
 MOCKUP_FILE = "playce-installer-mockup-v0.8.html"
+
+
+def _forbidden(msg):
+    from .store import Forbidden
+    return Forbidden(msg)
 
 
 class Unauthorized(ApiError):
@@ -99,6 +105,10 @@ def openapi_document() -> dict:
             "/v1/build-plans/{jobId}": {"get": op("Job state, blockers, required assets", "build-plans")},
             "/v1/build-plans/{jobId}/download": {"get": op("Download plan JSON (not installable)", "build-plans")},
             "/v1/assets": {"get": op("Offline asset sets in the asset store with SHA-256 verification", "bundles")},
+            "/v1/builder": {"get": op("Builder status (enabled only with serve --builder on an internet host) and recent jobs", "builder")},
+            "/v1/builder/jobs": {"post": op("Start asset build job {release, kube_version, arch, os[]} (admin)", "builder", None, "202")},
+            "/v1/builder/jobs/{jobId}": {"get": op("Build job state and log tail", "builder")},
+            "/v1/builder/jobs/{jobId}/cancel": {"post": op("Cancel running build job (admin)", "builder")},
             "/v1/clusters/{clusterId}/bundle-readiness": {"get": op("Installable bundle readiness checks (?mode=airgap|online)", "bundles")},
             "/v1/clusters/{clusterId}/bundles": {"get": op("Bundles generated for cluster", "bundles")},
             "/v1/bundles": {"post": op("Generate installable Kubespray bundle (409 BUNDLE_NOT_READY with failing checks)", "bundles", "BundleCreate", "201")},
@@ -131,8 +141,9 @@ def openapi_document() -> dict:
                 "format": {"enum": ["mockup-v0.8"]}, "mockup_spec": obj,
                 "ui_state": {"type": "object", "properties": {"done": {"type": "array", "items": {"type": "integer"}}, "step": {"type": "integer"}}}}},
             "MockupImport": {"type": "object", "properties": {"customer": obj, "bastion": obj, "spec": obj, "cluster_id": {"type": "string"}}},
-            "BundleCreate": {"type": "object", "required": ["cluster_id"], "properties": {
-                "cluster_id": {"type": "string"}, "spec_revision": {"type": "integer"},
+            "BundleCreate": {"type": "object", "properties": {
+                "cluster_id": {"type": "string"}, "cluster_ids": {"type": "array", "items": {"type": "string"}},
+                "spec_revision": {"type": "integer"}, "bastion_os": {"type": "string"}, "label": {"type": "string"},
                 "mode": {"enum": ["airgap", "online"]}, "accept_unverified_release": {"type": "boolean"}}},
             "BuildPlanCreate": {"type": "object", "required": ["cluster_id"], "properties": {
                 "cluster_id": {"type": "string"}, "spec_revision": {"type": "integer"},
@@ -451,6 +462,42 @@ class ApiHandler(BaseHTTPRequestHandler):
             while chunk := f.read(1024 * 1024):
                 self.wfile.write(chunk)
 
+    # ------------------------------------------------------- builder (internet build host, ADR 0007)
+    @route("GET", r"/v1/builder")
+    def builder_info(self, p, body):
+        return self._send(200, self.builder.info())
+
+    @route("POST", r"/v1/builder/jobs")
+    def builder_start(self, p, body):
+        if not p.is_admin:
+            raise _forbidden("builder jobs require the admin role")
+        try:
+            j = self.builder.start(p.id, body if isinstance(body, dict) else {})
+        except PermissionError as exc:
+            raise Invalid(str(exc), code="BUILDER_DISABLED")
+        except ValueError as exc:
+            raise Invalid(str(exc))
+        except RuntimeError as exc:
+            from .store import Conflict
+            raise Conflict(str(exc), code="BUILDER_BUSY")
+        self.store.audit_anonymous(p.id, "builder_start", j["job_id"])
+        return self._send(202, j, headers={"Location": f"/v1/builder/jobs/{j['job_id']}"})
+
+    @route("GET", r"/v1/builder/jobs/([A-Za-z0-9-]+)")
+    def builder_job(self, p, body, jid):
+        j = self.builder.get(jid)
+        if j is None:
+            raise NotFound("build job not found")
+        return self._send(200, j)
+
+    @route("POST", r"/v1/builder/jobs/([A-Za-z0-9-]+)/cancel")
+    def builder_cancel(self, p, body, jid):
+        if not p.is_admin:
+            raise _forbidden("builder jobs require the admin role")
+        if self.builder.get(jid) is None:
+            raise NotFound("build job not found")
+        return self._send(200, {"cancel_requested": self.builder.cancel(jid)})
+
     @route("GET", r"/v1/assets")
     def list_assets(self, p, body):
         return self._send(200, self.store.list_assets(p))
@@ -485,14 +532,15 @@ class ApiHandler(BaseHTTPRequestHandler):
 
 def make_server(store: Store, host: str = "127.0.0.1", port: int = 8765,
                 provider: ProviderFn | None = None, auth: PasswordFileAuth | None = None,
-                quiet: bool = False) -> ThreadingHTTPServer:
+                quiet: bool = False, builder=None) -> ThreadingHTTPServer:
     if host not in LOOPBACK_HOSTS:
         raise SystemExit("Refusing non-loopback bind: plain HTTP (no TLS) — use an SSH tunnel.")
     provider = provider or auth
     if provider is None:
         raise SystemExit("No authentication provider configured (users file required).")
     handler = type("BoundApiHandler", (ApiHandler,), {"store": store, "provider": staticmethod(provider),
-                                                     "auth": auth, "releases": store.releases})
+                                                     "auth": auth, "releases": store.releases,
+                                                     "builder": builder or BuilderService(store.assets.root or "var/assets", "out/build-logs", False)})
     server = ThreadingHTTPServer((host, port), handler)
     server.quiet = quiet
     server.daemon_threads = True
@@ -500,7 +548,7 @@ def make_server(store: Store, host: str = "127.0.0.1", port: int = 8765,
 
 
 def serve(db_path: str, users_file: str, host: str = "127.0.0.1", port: int = 8765,
-          assets_dir: str = "var/assets", bundles_dir: str = "out/bundles") -> None:
+          assets_dir: str = "var/assets", bundles_dir: str = "out/bundles", builder: bool = False) -> None:
     from .auth import UsersFile
     from .db import connect
     if host not in LOOPBACK_HOSTS:
@@ -518,13 +566,14 @@ def serve(db_path: str, users_file: str, host: str = "127.0.0.1", port: int = 87
         raise SystemExit(f"{users_file} has no users; run `superbuildtiger user add` first")
     from .assets import AssetStore
     store = Store(connect(db_path), assets=AssetStore(assets_dir), bundles_dir=bundles_dir)
-    server = make_server(store, host, port, auth=auth)
+    server = make_server(store, host, port, auth=auth,
+                         builder=BuilderService(assets_dir, Path(bundles_dir).parent / "build-logs", enabled=builder))
     real_port = server.server_address[1]
     print(f"SuperBuildTiger local API (PLAN ONLY): http://{host}:{real_port}/healthz", flush=True)
     print(f"Installer UI (v0.8 mockup + API bridge): http://{host}:{real_port}/{MOCKUP_FILE}", flush=True)
     print(f"Database: {db_path} (planning metadata only; no secrets; NOT encrypted)", flush=True)
     print(f"Login: password file {users_file}", flush=True)
-    print(f"Offline assets: {assets_dir} · Bundles: {bundles_dir}", flush=True)
+    print(f"Offline assets: {assets_dir} · Bundles: {bundles_dir} · Builder (internet downloads): {'ENABLED' if builder else 'disabled'}", flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

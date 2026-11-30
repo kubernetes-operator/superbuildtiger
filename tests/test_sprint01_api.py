@@ -249,7 +249,12 @@ class TestBindAndLiveOperations(unittest.TestCase):
 
     def test_source_has_no_live_execution_primitives(self):
         forbidden = re.compile(r"\b(subprocess|paramiko|fabric|os\.system|os\.popen|pty\.spawn|urllib\.request|requests\.|ansible_runner|kubernetes\.client)\b")
+        # ADR 0007 allowlist: the internet build-host tool and the installer that runs on the site Bastion.
+        allowed = {ROOT / "src/superbuildtiger/builder.py",
+                   ROOT / "src/superbuildtiger/bundle_templates/installer/playce_installer.py"}
         for f in sorted((ROOT / "src/superbuildtiger").rglob("*.py")):
+            if f in allowed:
+                continue
             text = f.read_text(encoding="utf-8")
             with self.subTest(file=f.name):
                 self.assertIsNone(forbidden.search(text), f"{f}: {forbidden.search(text)}")

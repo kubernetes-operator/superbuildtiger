@@ -104,3 +104,13 @@
 | P2 | 번들 생성 비동기화 + 진행률, 오래된 번들 정리 | 대용량 자산 시 요청 시간 |
 | P2 | 번들 서명(cosign/minisign) | 현재 SHA-256만 |
 | P3 | kubeadm 엔진 번들 | ADR 0001 |
+
+
+## Sprint 03 — Builder(인터넷) / Air-gap Installer(Bastion) (2026-11-30, ADR 0007)
+
+- `builder.py`: Kubespray 자산 세트 + 오프라인 OS 저장소(ubuntu-22.04/24.04, el8/el9; Kubespray system_packages + Playce 패키지, 의존성 폐쇄) 수집. CLI `builder build|kubespray|os`, 웹 빌드 작업(`serve --builder`, admin, 로그 tail).
+- 인스톨러 v2: `installer/playce_installer.py`(대화형, 재개 가능) + `prepare.yml`(저장소 전환·패키지·튜닝). kubeconfig 병합·context 전환.
+- 멀티 클러스터 번들(`cluster_ids`), Bastion OS 저장소로 podman 오프라인 설치.
+- UI: 함께 넣을 클러스터 선택, Bastion OS, 자산 누락 시 인터넷 빌드 실행/안내 + 진행 로그.
+- 테스트: 단위 91개(1개는 root 환경에서 skip), 브라우저 E2E 9단계(OS 저장소 누락 → 빌드 안내 → READY → 다운로드 → 현장 verify). 인스톨러 접속 테스트 흐름을 응답 없는 TEST-NET IP로 확인.
+- 미수행: 실제 빌드 실행(수 GB 다운로드 — 이 세션에서 권한 정책으로 차단됨), 실제 노드 prepare/deploy.

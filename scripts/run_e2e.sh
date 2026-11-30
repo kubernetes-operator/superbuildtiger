@@ -12,6 +12,7 @@ USERS="$OUT/auth/users.json"
 E2E_USER=e2e-admin
 E2E_PASS=$(python3 -c 'import secrets; print("Aa1!" + secrets.token_urlsafe(18))')
 export E2E_USER E2E_PASS
+export E2E_ASSETS="$PWD/$OUT/assets"
 printf '%s\n' "$E2E_PASS" | python3 -m superbuildtiger.cli user add "$E2E_USER" --role admin --password-stdin --users-file "$USERS" >/dev/null
 # Fixture offline asset set (random bytes + real SHA-256; the test fake kubespray tarball carries offline.yml)
 python3 - "$OUT/assets" <<'PY'
@@ -29,4 +30,4 @@ for _ in $(seq 1 30); do curl -fsS "http://127.0.0.1:$PORT/healthz" >/dev/null 2
 node scripts/e2e_build_plan_ui.mjs "http://127.0.0.1:$PORT" "$OUT"
 # Site-side check of the downloaded bundle: extract and run `install.sh verify` (checksums only, no changes)
 B=$(cat "$OUT/bundle-path.txt"); mkdir -p "$OUT/site" && tar -xf "$B" -C "$OUT/site"
-(cd "$OUT"/site/playce-kube-* && bash install.sh verify)
+(cd "$OUT"/site/playce-kube-* && ./install.sh verify --work-dir "$PWD/../../site-work" && python3 -c "import json;b=json.load(open('bundle.json'));print('  bundle.json:',b['mode'],[c['name'] for c in b['clusters']],[r['key'] for r in b['os_repos']])")

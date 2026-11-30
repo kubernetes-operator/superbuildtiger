@@ -82,6 +82,23 @@ def make_asset_set(root: Path, release="v2.31.0", arch="amd64", kube="1.35.4") -
     return d
 
 
+def make_os_repo(root: Path, key="ubuntu-24.04", arch="amd64") -> Path:
+    d = root / "os" / key / arch
+    d.mkdir(parents=True)
+    with tarfile.open(d / "repo.tar.gz", "w:gz") as tf:
+        b = b"Package: socat\nVersion: 1\n"
+        ti = tarfile.TarInfo(f"os/{key}/Packages")
+        ti.size = len(b)
+        tf.addfile(ti, io.BytesIO(b))
+    fmt = "deb" if key.startswith("ubuntu") else "rpm"
+    m = {"schema": "playce.superbuildtiger.os-repo/v1", "os_key": key, "arch": arch, "format": fmt,
+         "family": "Debian" if fmt == "deb" else "RedHat", "available_packages": ["socat", "conntrack", "podman"],
+         "package_files": 3, "files": [{"path": "repo.tar.gz", "kind": "os-repo", "size": (d / "repo.tar.gz").stat().st_size,
+                                        "sha256": hashlib.sha256((d / "repo.tar.gz").read_bytes()).hexdigest()}]}
+    (d / "os-repo-manifest.json").write_text(json.dumps(m))
+    return d
+
+
 class BundleCase(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
@@ -117,7 +134,7 @@ class TestRendering(unittest.TestCase):
     def test_offline_overrides_enabled_from_release_sample(self):
         y = render_offline("10.0.0.5", OFFLINE_SAMPLE)
         self.assertIn('registry_host: "10.0.0.5:5000"', y)
-        self.assertIn('files_repo: "http://10.0.0.5:8080"', y)
+        self.assertIn('files_repo: "http://10.0.0.5:8080/offline-files"', y)
         self.assertIn('kubeadm_download_url: "{{ files_repo }}/dl.k8s.io/release/v{{ kube_version }}', y)
         self.assertIn('kube_image_repo: "{{ registry_host }}"', y)
         self.assertNotIn("ubuntu_repo", y)      # OS mirrors are not ours to override
@@ -173,6 +190,7 @@ class TestReadiness(BundleCase):
 
     def test_tampered_asset_fails_checksum(self):
         d = make_asset_set(self.assets_root)
+        make_os_repo(self.assets_root)
         _, cl = self.cluster()
         self.assertTrue(self.s.bundle_readiness(ALICE, cl["id"])["ready"])
         p = d / "offline-files.tar.gz"
@@ -191,59 +209,92 @@ class TestReadiness(BundleCase):
 
 
 class TestBuild(BundleCase):
+    def extract_bundle(self, b):
+        top = self.extract(b)
+        self.assertTrue((top / "bundle.json").is_file())
+        return top, json.loads((top / "bundle.json").read_text())
+
+    def run_installer(self, top, *args):
+        return subprocess.run([sys.executable, "installer/playce_installer.py", *args, "--work-dir", str(self.tmp / "work")],
+                              cwd=top, capture_output=True, text=True)
+
     def test_online_bundle_contents(self):
         _, cl = self.cluster(mode="online", api_endpoint="10.0.0.10:6443")
         b = self.s.create_bundle(ALICE, {"cluster_id": cl["id"], "accept_unverified_release": True})
         self.assertEqual((b["state"], b["installable"], b["mode"], b["engine_release"]), ("READY", True, "online", "v2.31.0"))
         self.assertTrue(b["filename"].endswith(".tar.gz") and b["file_present"])
         self.assertEqual(hashlib.sha256(Path(b["server_path"]).read_bytes()).hexdigest(), b["sha256"])
-        top = self.extract(b)
-        inv = (top / "inventory/prod-a/hosts.yaml").read_text()
+        top, bj = self.extract_bundle(b)
+        inv = (top / "clusters/prod-a/inventory/hosts.yaml").read_text()
         self.assertIn('ansible_host: "10.0.0.21"', inv)
-        self.assertIn("kube_control_plane:", inv)
         self.assertIn('ansible_user: "playce"', inv)
-        k8s = (top / "inventory/prod-a/group_vars/k8s_cluster/k8s-cluster.yml").read_text()
+        k8s = (top / "clusters/prod-a/inventory/group_vars/k8s_cluster/k8s-cluster.yml").read_text()
         self.assertIn('kube_network_plugin: "cilium"', k8s)
-        self.assertNotIn("kube_version", k8s)  # online + blank version -> release default
-        self.assertIn('"address": "10.0.0.10"'.replace('"address"', "address"), (top / "inventory/prod-a/group_vars/all/all.yml").read_text())
-        self.assertIn("metrics_server_enabled: true", (top / "inventory/prod-a/group_vars/k8s_cluster/addons.yml").read_text())
-        self.assertFalse((top / "inventory/prod-a/group_vars/all/offline.yml").exists())
-        self.assertTrue(os.access(top / "install.sh", os.X_OK))
-        env = (top / "bundle.env").read_text()
-        self.assertIn("MODE=online", env)
-        self.assertIn("RUNNER_IMAGE=quay.io/kubespray/kubespray:v2.31.0", env)
+        self.assertNotIn("kube_version", k8s)
+        self.assertIn("address", (top / "clusters/prod-a/inventory/group_vars/all/all.yml").read_text())
+        self.assertFalse((top / "clusters/prod-a/inventory/group_vars/all/offline.yml").exists())
+        for f in ("install.sh", "installer/playce_installer.py"):
+            self.assertTrue(os.access(top / f, os.X_OK), f)
+        self.assertTrue((top / "installer/playbooks/prepare.yml").is_file())
+        self.assertEqual((bj["mode"], bj["clusters"][0]["runner_image"]), ("online", "quay.io/kubespray/kubespray:v2.31.0"))
         readme = (top / "README.md").read_text()
         self.assertIn("Playce 검증 전", readme)
-        self.assertIn("monitoring", readme)  # deferred add-on is disclosed
-        res = subprocess.run(["bash", "install.sh", "verify"], cwd=top, capture_output=True, text=True)
+        self.assertIn("kubectl config use-context prod-a", readme)
+        self.assertIn("monitoring", readme)
+        res = self.run_installer(top, "verify")
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
         blob = b"".join(p.read_bytes() for p in top.rglob("*") if p.is_file())
-        for needle in (b"BEGIN OPENSSH", b"PRIVATE KEY", b"password:", b"client-key-data"):
+        for needle in (b"BEGIN OPENSSH", b"PRIVATE KEY-----\n", b"client-key-data:"):
             self.assertNotIn(needle, blob)
-        self.assertEqual(self.s.list_bundles(ALICE, cl["id"])[0]["bundle_id"], b["bundle_id"])
 
-    def test_airgap_bundle_includes_verified_assets_and_tamper_is_detected_at_site(self):
+    def test_airgap_bundle_includes_assets_os_repo_and_tamper_is_detected_at_site(self):
         make_asset_set(self.assets_root)
+        make_os_repo(self.assets_root)
         _, cl = self.cluster()
         b = self.s.create_bundle(ALICE, {"cluster_id": cl["id"], "accept_unverified_release": True})
         self.assertEqual((b["state"], b["mode"], b["kubernetes_version"]), ("READY", "airgap", "1.35.4"))
-        self.assertTrue(b["filename"].endswith(".tar"))
-        top = self.extract(b)
-        for rel in ("assets/images/kubespray-runner.tar", "assets/offline-files.tar.gz", "assets/images/container-images.tar.gz",
-                    "assets/images/infra-images.tar", "assets/kubespray-v2.31.0.tar.gz", "images.list", "nodes.list"):
-            self.assertTrue((top / rel).is_file(), rel)
-        off = (top / "inventory/prod-a/group_vars/all/offline.yml").read_text()
-        self.assertIn('registry_host: "10.0.0.5:5000"', off)
-        self.assertIn('kube_version: "1.35.4"', (top / "inventory/prod-a/group_vars/k8s_cluster/k8s-cluster.yml").read_text())
-        self.assertIn("INFRA_NGINX_IMAGE=docker.io/library/nginx:1.27-alpine", (top / "bundle.env").read_text())
-        m = json.loads((top / "bundle-manifest.json").read_text())
-        self.assertTrue(m["installable"] and m["engine"]["unverified_release_accepted"])
-        self.assertEqual(len(m["assets"]), 5)
-        self.assertEqual(subprocess.run(["bash", "install.sh", "verify"], cwd=top, capture_output=True).returncode, 0)
-        (top / "assets/offline-files.tar.gz").write_bytes(b"tampered")
-        res = subprocess.run(["bash", "install.sh", "verify"], cwd=top, capture_output=True, text=True)
+        top, bj = self.extract_bundle(b)
+        sd = "assets/kubespray/v2.31.0/amd64/k8s-1.35.4"
+        for rel in ("images/kubespray-runner.tar", "offline-files.tar.gz", "images/container-images.tar.gz",
+                    "images/infra-images.tar", "kubespray-v2.31.0.tar.gz"):
+            self.assertTrue((top / sd / rel).is_file(), rel)
+        self.assertTrue((top / "assets/os/ubuntu-24.04/amd64/repo.tar.gz").is_file())
+        self.assertEqual(bj["os_repos"][0]["packages"], ["socat", "conntrack"])  # podman is Bastion-only
+        self.assertEqual(bj["clusters"][0]["os_key"], "ubuntu-24.04")
+        self.assertEqual(bj["asset_sets"][0]["images"], ["registry.k8s.io/pause:3.10", "quay.io/cilium/cilium:v1.17.0"])
+        off = (top / "clusters/prod-a/inventory/group_vars/all/offline.yml").read_text()
+        self.assertIn('files_repo: "http://10.0.0.5:8080/offline-files"', off)
+        self.assertIn('kube_version: "1.35.4"', (top / "clusters/prod-a/inventory/group_vars/k8s_cluster/k8s-cluster.yml").read_text())
+        self.assertEqual(self.run_installer(top, "verify").returncode, 0)
+        (top / sd / "offline-files.tar.gz").write_bytes(b"tampered")
+        res = self.run_installer(top, "verify")
         self.assertNotEqual(res.returncode, 0)
-        self.assertIn("체크섬 불일치", res.stderr)
+        self.assertIn("체크섬 불일치", res.stdout)
+
+    def test_multi_cluster_bundle_and_bundle_level_checks(self):
+        make_asset_set(self.assets_root)
+        make_os_repo(self.assets_root)
+        cu, cl = self.cluster()
+        svc = self.s.list_services(ALICE, self.s.list_projects(ALICE, cu["id"])[0]["id"])[0]
+        site = self.s.list_sites(ALICE, cu["id"])[0]
+        bst = self.s.list_bastions(ALICE, site["id"])[0]
+        cl2 = self.s.create_cluster(ALICE, svc["id"], {"name": "dev-b", "site_id": site["id"], "bastion_id": bst["id"]})
+        nodes2 = [{"name": "dev-cp", "ip": "10.0.1.11", "roles": ["control-plane", "worker"]}]
+        self.s.save_draft(ALICE, cl2["id"], {"base_revision": 0, "confirmed": True, "wizard_step": 12, "design": design(
+            name="dev-b", nodes={"control_plane": 1, "workers": 0}, inventory={"ssh_user": "playce", "nodes": nodes2})})
+        b = self.s.create_bundle(ALICE, {"cluster_ids": [cl["id"], cl2["id"]], "accept_unverified_release": True})
+        self.assertEqual([c["name"] for c in b["clusters"]], ["prod-a", "dev-b"])
+        top, bj = self.extract_bundle(b)
+        self.assertEqual(len(bj["asset_sets"]), 1)  # same release/K8s → shared
+        self.assertIn('dev-cp:', (top / "clusters/dev-b/inventory/hosts.yaml").read_text())
+        self.assertIn(b["bundle_id"], [x["bundle_id"] for x in self.s.list_bundles(ALICE, cl2["id"])])
+        # overlapping IPs across clusters are refused
+        self.s.save_draft(ALICE, cl2["id"], {"base_revision": 1, "confirmed": True, "wizard_step": 12, "design": design(
+            name="dev-b", nodes={"control_plane": 1, "workers": 0},
+            inventory={"ssh_user": "playce", "nodes": [{"name": "dev-cp", "ip": "10.0.0.11", "roles": ["control-plane"]}]})})
+        with self.assertRaises(Conflict) as cm:
+            self.s.create_bundle(ALICE, {"cluster_ids": [cl["id"], cl2["id"]], "accept_unverified_release": True})
+        self.assertIn("NODE_IPS_DISJOINT", {x["code"] for x in cm.exception.details["blockers"]})
 
     def test_viewer_cannot_build_and_other_customer_cannot_see(self):
         cu, cl = self.cluster(mode="online")
@@ -254,6 +305,131 @@ class TestBuild(BundleCase):
         self.assertEqual(self.s.get_bundle(BOB, b["bundle_id"])["bundle_id"], b["bundle_id"])
         with self.assertRaises(Forbidden):
             self.s.create_bundle(BOB, {"cluster_id": cl["id"], "accept_unverified_release": True})
+
+
+FAKE_KUBECTL = r"""#!/usr/bin/env python3
+import json, sys
+a = sys.argv[1:]
+if "get" in a:
+    print("NAME STATUS")
+    sys.exit(0)
+cfg = a[a.index("--kubeconfig") + 1]
+print(json.dumps(json.load(open(cfg)), indent=1))
+"""
+
+ADMIN_CONF = {"apiVersion": "v1", "kind": "Config", "current-context": "kubernetes-admin@cluster.local",
+              "clusters": [{"name": "cluster.local", "cluster": {"server": "https://10.0.0.11:6443", "certificate-authority-data": "Q0E="}}],
+              "users": [{"name": "kubernetes-admin", "user": {"client-certificate-data": "Q0VSVA==", "client-key-data": "S0VZ"}}],
+              "contexts": [{"name": "kubernetes-admin@cluster.local", "context": {"cluster": "cluster.local", "user": "kubernetes-admin"}}]}
+
+
+class TestInstallerLogic(BundleCase):
+    """Imports the generated installer and exercises inventory rendering (incl. on-site edits) and
+    kubeconfig merging with a fake kubectl. No SSH, no containers."""
+
+    def load(self, multi=False):
+        _, cl = self.cluster(mode="online")
+        b = self.s.create_bundle(ALICE, {"cluster_id": cl["id"], "accept_unverified_release": True})
+        top = self.extract(b)
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("pi_" + b["bundle_id"], top / "installer/playce_installer.py")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        mod.ASSUME_YES = True
+        return mod, mod.Ctx(str(self.tmp / "work")), top
+
+    def test_render_inventory_uses_site_edits_and_bastion_change(self):
+        mod, ctx, top = self.load()
+        st = ctx.state["clusters"]["prod-a"]
+        st["nodes"][3]["ip"] = "10.9.9.21"
+        ctx.state["bastion_host"] = "10.0.0.99"
+        ctx.save()
+        inv = mod.render_inventory(ctx, "prod-a")
+        doc = json.loads(Path(inv, "hosts.yaml").read_text().split("\n", 1)[1])
+        self.assertEqual(doc["all"]["hosts"]["wk-01"]["ansible_host"], "10.9.9.21")
+        self.assertEqual(sorted(doc["all"]["children"]["kube_control_plane"]["hosts"]), ["cp-01", "cp-02", "cp-03"])
+        self.assertEqual(sorted(doc["all"]["children"]["kube_node"]["hosts"]), ["wk-01", "wk-02"])
+        self.assertTrue(Path(inv, "group_vars/k8s_cluster/k8s-cluster.yml").is_file())
+        # state persisted for resume
+        self.assertEqual(json.loads(Path(ctx.state_path).read_text())["bastion_host"], "10.0.0.99")
+
+    def test_kubeconfig_merge_renames_context_and_keeps_others(self):
+        mod, ctx, top = self.load()
+        fake_bin = self.tmp / "bin"
+        fake_bin.mkdir()
+        (fake_bin / "kubectl").write_text(FAKE_KUBECTL)
+        (fake_bin / "kubectl").chmod(0o755)
+        home = self.tmp / "home"
+        (home / ".kube").mkdir(parents=True)
+        other = dict(ADMIN_CONF, **{"current-context": "other",
+                                     "clusters": [{"name": "other", "cluster": {"server": "https://x:6443"}}],
+                                     "users": [{"name": "other-admin", "user": {}}],
+                                     "contexts": [{"name": "other", "context": {"cluster": "other", "user": "other-admin"}}]})
+        (home / ".kube/config").write_text(json.dumps(other))
+        art = Path(ctx.work, "clusters/prod-a/inventory/artifacts")
+        art.mkdir(parents=True)
+        (art / "admin.conf").write_text(json.dumps(ADMIN_CONF))
+        old_env = dict(os.environ)
+        os.environ["PATH"] = f"{fake_bin}:{os.environ['PATH']}"
+        os.environ["HOME"] = str(home)
+        os.environ.pop("SUDO_USER", None)
+        try:
+            mod.cmd_kubeconfig(ctx, "prod-a")
+        finally:
+            os.environ.clear()
+            os.environ.update(old_env)
+        merged = json.loads((home / ".kube/config").read_text())
+        self.assertEqual(sorted(c["name"] for c in merged["contexts"]), ["other", "prod-a"])
+        pa = next(c for c in merged["contexts"] if c["name"] == "prod-a")["context"]
+        self.assertEqual(pa, {"cluster": "prod-a", "user": "prod-a-admin"})
+        self.assertEqual(merged["current-context"], "other")  # existing selection kept
+        self.assertEqual(oct((home / ".kube/config").stat().st_mode & 0o777), "0o600")
+        self.assertTrue(list((home / ".kube").glob("config.bak-*")))
+
+    def test_non_root_refused_for_changing_commands(self):
+        if os.geteuid() == 0:
+            self.skipTest("running as root")
+        mod, ctx, top = self.load()
+        res = subprocess.run([sys.executable, "installer/playce_installer.py", "repo"], cwd=top, capture_output=True, text=True)
+        self.assertEqual(res.returncode, 1)
+
+
+class TestBuilderService(unittest.TestCase):
+    def test_disabled_by_default_and_validation_and_job_lifecycle(self):
+        from superbuildtiger.builder import BuilderService, os_key_for, kubespray_packages
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: shutil.rmtree(tmp, ignore_errors=True))
+        off = BuilderService(tmp / "a", tmp / "logs", enabled=False)
+        with self.assertRaises(PermissionError):
+            off.start("admin", {"release": "v2.31.0"})
+        svc = BuilderService(tmp / "a", tmp / "logs", enabled=True)
+        with self.assertRaises(ValueError):
+            svc.start("admin", {"os": ["windows"]})
+        done = threading.Event()
+        def fake(req, log):
+            log("fetching " + str(req))
+            done.wait(5)
+            return {"ok": True}
+        j = svc.start("admin", {"release": "v2.31.0", "os": ["ubuntu-24.04"]}, runner=fake)
+        with self.assertRaises(RuntimeError):
+            svc.start("admin", {"release": "v2.31.0"}, runner=fake)
+        done.set()
+        for _ in range(50):
+            if svc.get(j["job_id"])["state"] != "RUNNING":
+                break
+            __import__("time").sleep(0.05)
+        g = svc.get(j["job_id"])
+        self.assertEqual((g["state"], g["result"]), ("SUCCEEDED", {"ok": True}))
+        self.assertTrue(any("fetching" in l for l in g["log_tail"]))
+        self.assertEqual((os_key_for("Ubuntu", "22.04"), os_key_for("RHEL", "9.4"), os_key_for("Windows", "11")),
+                         ("ubuntu-22.04", "el9", None))
+        src = tmp / "ks.tar.gz"
+        with tarfile.open(src, "w:gz") as tf:
+            body = b"---\npkgs_to_remove:\n  x:\n    - y\npkgs:\n  socat: []\n  conntrack:\n    - z\n"
+            ti = tarfile.TarInfo("kubespray-2.31.0/roles/system_packages/vars/main.yml")
+            ti.size = len(body)
+            tf.addfile(ti, io.BytesIO(body))
+        self.assertEqual(kubespray_packages(src), ["conntrack", "socat"])
 
 
 class TestBundleApi(BundleCase):

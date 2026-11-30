@@ -63,6 +63,15 @@ def main(argv=None):
     sv.add_argument("--users-file", default=DEFAULT_USERS_FILE, help="Password file (JSON, chmod 600)")
     sv.add_argument("--assets-dir", default="var/assets", help="Offline asset store (from scripts/fetch-kubespray-assets.sh)")
     sv.add_argument("--bundles-dir", default="out/bundles", help="Where generated installer bundles are written")
+    sv.add_argument("--builder", action="store_true", help="Enable web-triggered asset builds (INTERNET-connected build host only)")
+    bd = sub.add_parser("builder", help="INTERNET build host: collect Kubespray assets + offline OS repos into the asset store")
+    bd.add_argument("action", choices=["build", "kubespray", "os"])
+    bd.add_argument("--release", default=None, help="Kubespray tag/line (default: pinned latest-1)")
+    bd.add_argument("--kube-version", default=None)
+    bd.add_argument("--arch", default="amd64", choices=["amd64", "arm64"])
+    bd.add_argument("--os", action="append", default=[], help="OS repo key (repeatable): ubuntu-22.04, ubuntu-24.04, el8, el9")
+    bd.add_argument("--assets-dir", default="var/assets")
+    bd.add_argument("--force", action="store_true")
     a = sub.add_parser("assets", help="List / verify offline asset sets (read-only; never downloads)")
     a.add_argument("action", choices=["list"])
     a.add_argument("--assets-dir", default="var/assets")
@@ -87,10 +96,25 @@ def main(argv=None):
     if args.command == "serve":
         from .api import serve
         Path(args.db).parent.mkdir(parents=True, exist_ok=True)
-        serve(args.db, args.users_file, args.host, args.port, args.assets_dir, args.bundles_dir)
+        serve(args.db, args.users_file, args.host, args.port, args.assets_dir, args.bundles_dir, args.builder)
         return 0
     if args.command == "user":
         return user_command(args)
+    if args.command == "builder":
+        from .builder import Builder, BuildError
+        try:
+            b = Builder(args.assets_dir)
+            if args.action == "os":
+                for k in args.os or ["ubuntu-24.04"]:
+                    b.fetch_os_repo(k, args.arch, force=args.force)
+            elif args.action == "kubespray":
+                b.fetch_kubespray(args.release, args.arch, args.kube_version, args.force)
+            else:
+                print(json.dumps(b.build(args.release, args.arch, args.kube_version, args.os, args.force), indent=2))
+        except BuildError as exc:
+            print(f"BUILD FAILED: {exc}", file=sys.stderr)
+            return 4
+        return 0
     if args.command == "assets":
         from .assets import AssetStore
         d = AssetStore(args.assets_dir).describe()

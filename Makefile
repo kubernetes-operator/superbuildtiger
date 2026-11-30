@@ -19,10 +19,12 @@ preview:
 serve:
 	$(PYTHON) -m superbuildtiger.cli serve --port 8765 --db out/superbuildtiger-dev.sqlite3 --users-file var/auth/users.json --assets-dir var/assets --bundles-dir out/bundles
 
-# Offline assets (run on an internet-connected build host; copies into var/assets). Example: make assets RELEASE=v2.31.0
-.PHONY: assets assets-list
-assets:
-	bash scripts/fetch-kubespray-assets.sh --release $(RELEASE) --arch $(or $(ARCH),amd64) $(if $(KUBE),--kube-version $(KUBE),) --out var/assets
+# Builder — INTERNET-connected build host only (ADR 0007). Example: make build-assets RELEASE=v2.31.0 OS="ubuntu-24.04 el9"
+.PHONY: build-assets assets-list serve-builder
+build-assets:
+	$(PYTHON) -m superbuildtiger.cli builder build $(if $(RELEASE),--release $(RELEASE),) --arch $(or $(ARCH),amd64) $(if $(KUBE),--kube-version $(KUBE),) $(foreach o,$(or $(OS),ubuntu-24.04),--os $(o)) --assets-dir var/assets
+serve-builder:
+	$(PYTHON) -m superbuildtiger.cli serve --port 8765 --db out/superbuildtiger-dev.sqlite3 --users-file var/auth/users.json --assets-dir var/assets --bundles-dir out/bundles --builder
 assets-list:
 	$(PYTHON) -m superbuildtiger.cli assets list --assets-dir var/assets
 

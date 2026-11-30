@@ -1,0 +1,194 @@
+---
+# Playce Kube node preparation (run by playce_installer inside the Kubespray runner image).
+# ansible.builtin modules only. Vars come from prepare-vars.json (see playce_installer.cmd_prepare).
+- name: Playce Kube — prepare nodes (repository, packages, tuning)
+  hosts: k8s_cluster
+  become: true
+  gather_facts: true
+  any_errors_fatal: false
+  vars:
+    playce_backup_dir: /etc/playce-backup
+    playce_modules: [overlay, br_netfilter, ip_vs, ip_vs_rr, ip_vs_wrr, ip_vs_sh, nf_conntrack]
+    playce_sysctl:
+      net.bridge.bridge-nf-call-iptables: 1
+      net.bridge.bridge-nf-call-ip6tables: 1
+      net.ipv4.ip_forward: 1
+      net.ipv4.conf.all.rp_filter: 0
+      net.ipv4.neigh.default.gc_thresh1: 4096
+      net.ipv4.neigh.default.gc_thresh2: 8192
+      net.ipv4.neigh.default.gc_thresh3: 16384
+      net.core.somaxconn: 32768
+      net.core.netdev_max_backlog: 16384
+      net.ipv4.tcp_max_syn_backlog: 8096
+      net.netfilter.nf_conntrack_max: 1048576
+      fs.inotify.max_user_watches: 1048576
+      fs.inotify.max_user_instances: 8192
+      fs.file-max: 2097152
+      vm.max_map_count: 262144
+      vm.swappiness: 0
+      kernel.pid_max: 4194304
+  tasks:
+    - name: Backup directory
+      ansible.builtin.file: {path: "{{ playce_backup_dir }}", state: directory, mode: "0700"}
+
+    # ------------------------------------------------------------ OS repository → Bastion (air-gap)
+    - name: Debian | move existing apt sources to backup
+      ansible.builtin.shell: |
+        set -e
+        ts=$(date +%Y%m%d%H%M%S); mkdir -p {{ playce_backup_dir }}/apt-$ts
+        [ -f /etc/apt/sources.list ] && mv /etc/apt/sources.list {{ playce_backup_dir }}/apt-$ts/ || true
+        for f in /etc/apt/sources.list.d/*; do [ -e "$f" ] && [ "$(basename $f)" != playce.list ] && mv "$f" {{ playce_backup_dir }}/apt-$ts/ || true; done
+      args: {executable: /bin/bash}
+      when: playce_mode == 'airgap' and ansible_os_family == 'Debian'
+      changed_when: true
+
+    - name: Debian | Playce offline apt repository
+      ansible.builtin.copy:
+        dest: /etc/apt/sources.list.d/playce.list
+        content: "deb [trusted=yes] {{ playce_repo_url }} ./\n"
+        mode: "0644"
+      when: playce_mode == 'airgap' and ansible_os_family == 'Debian'
+
+    - name: RedHat | move existing yum repos to backup
+      ansible.builtin.shell: |
+        set -e
+        ts=$(date +%Y%m%d%H%M%S); mkdir -p {{ playce_backup_dir }}/yum-$ts
+        for f in /etc/yum.repos.d/*.repo; do [ -e "$f" ] && [ "$(basename $f)" != playce.repo ] && mv "$f" {{ playce_backup_dir }}/yum-$ts/ || true; done
+      args: {executable: /bin/bash}
+      when: playce_mode == 'airgap' and ansible_os_family == 'RedHat'
+      changed_when: true
+
+    - name: RedHat | Playce offline yum repository
+      ansible.builtin.copy:
+        dest: /etc/yum.repos.d/playce.repo
+        content: |
+          [playce]
+          name=Playce Kube offline repository
+          baseurl={{ playce_repo_url }}
+          enabled=1
+          gpgcheck=0
+          module_hotfixes=1
+        mode: "0644"
+      when: playce_mode == 'airgap' and ansible_os_family == 'RedHat'
+
+    # ------------------------------------------------------------ packages
+    - name: Debian | install packages
+      ansible.builtin.apt:
+        name: "{{ playce_packages }}"
+        state: present
+        update_cache: true
+        install_recommends: false
+      when: ansible_os_family == 'Debian' and playce_packages | length > 0
+
+    - name: RedHat | install packages
+      ansible.builtin.dnf:
+        name: "{{ playce_packages }}"
+        state: present
+        disablerepo: "{{ '*' if playce_mode == 'airgap' else omit }}"
+        enablerepo: "{{ 'playce' if playce_mode == 'airgap' else omit }}"
+      when: ansible_os_family == 'RedHat' and playce_packages | length > 0
+
+    # ------------------------------------------------------------ tuning
+    - name: Disable swap now
+      ansible.builtin.command: swapoff -a
+      changed_when: false
+
+    - name: Disable swap in fstab
+      ansible.builtin.replace:
+        path: /etc/fstab
+        regexp: '^([^#].*\sswap\s.*)$'
+        replace: '# \1  # disabled by playce'
+        backup: true
+
+    - name: Kernel modules (persistent)
+      ansible.builtin.copy:
+        dest: /etc/modules-load.d/playce-k8s.conf
+        content: "{{ playce_modules | join('\n') }}\n"
+        mode: "0644"
+
+    - name: Kernel modules (load now)
+      ansible.builtin.command: "modprobe {{ item }}"
+      loop: "{{ playce_modules }}"
+      changed_when: false
+      failed_when: false
+
+    - name: sysctl tuning
+      ansible.builtin.copy:
+        dest: /etc/sysctl.d/90-playce-k8s.conf
+        content: |
+          {% for k, v in playce_sysctl.items() %}
+          {{ k }} = {{ v }}
+          {% endfor %}
+        mode: "0644"
+      register: playce_sysctl_file
+
+    - name: Apply sysctl
+      ansible.builtin.command: sysctl --system
+      when: playce_sysctl_file.changed
+      changed_when: true
+
+    - name: File/process limits
+      ansible.builtin.copy:
+        dest: /etc/security/limits.d/90-playce-k8s.conf
+        content: |
+          * soft nofile 1048576
+          * hard nofile 1048576
+          * soft nproc 65535
+          * hard nproc 65535
+        mode: "0644"
+
+    - name: Hostname = inventory name
+      ansible.builtin.hostname: {name: "{{ inventory_hostname }}"}
+      when: playce_set_hostname | bool
+
+    - name: /etc/hosts — cluster nodes
+      ansible.builtin.blockinfile:
+        path: /etc/hosts
+        marker: "# {mark} PLAYCE KUBE NODES"
+        block: |
+          {% for h in groups['k8s_cluster'] %}
+          {{ hostvars[h]['ip'] }} {{ h }}
+          {% endfor %}
+      when: playce_manage_hosts | bool
+
+    - name: Disable firewalld
+      ansible.builtin.systemd: {name: firewalld, state: stopped, enabled: false}
+      when: playce_disable_firewall | bool and ansible_os_family == 'RedHat'
+      failed_when: false
+
+    - name: Disable ufw
+      ansible.builtin.command: ufw disable
+      when: playce_disable_firewall | bool and ansible_os_family == 'Debian'
+      failed_when: false
+      changed_when: false
+
+    - name: SELinux permissive (runtime)
+      ansible.builtin.command: setenforce 0
+      when: playce_selinux_permissive | bool and ansible_os_family == 'RedHat'
+      failed_when: false
+      changed_when: false
+
+    - name: SELinux permissive (persistent)
+      ansible.builtin.lineinfile: {path: /etc/selinux/config, regexp: '^SELINUX=', line: 'SELINUX=permissive'}
+      when: playce_selinux_permissive | bool and ansible_os_family == 'RedHat'
+      failed_when: false
+
+    - name: chrony servers
+      ansible.builtin.copy:
+        dest: "{{ '/etc/chrony/conf.d/playce.conf' if ansible_os_family == 'Debian' else '/etc/chrony.d/playce.conf' }}"
+        content: |
+          {% for s in playce_ntp_servers %}
+          server {{ s }} iburst
+          {% endfor %}
+        mode: "0644"
+      when: playce_ntp_servers | length > 0
+      register: playce_chrony
+
+    - name: Restart chrony
+      ansible.builtin.systemd: {name: "{{ 'chrony' if ansible_os_family == 'Debian' else 'chronyd' }}", state: restarted, enabled: true}
+      when: playce_chrony is changed
+      failed_when: false
+
+    - name: Summary
+      ansible.builtin.debug:
+        msg: "{{ inventory_hostname }} prepared: {{ ansible_distribution }} {{ ansible_distribution_version }}, kernel {{ ansible_kernel }}, swap off, modules + sysctl applied"

@@ -101,8 +101,19 @@ if (await page.locator('#v10-bastion').isEnabled()) await page.fill('#v10-bastio
 const nrows = await page.locator('[data-v10-ip]').count();
 assert(nrows === 5, 'node rows prefilled from design (cp3+wk2): ' + nrows);
 for (let i = 0; i < nrows; i++) await page.fill(`[data-v10-ip="${i}"]`, `10.0.0.${11 + i}`);
+// first check: OS repo missing → NOT READY + internet build offer (builder disabled on this server → CLI hint)
 await page.click('#v10-check');
 await page.waitForSelector('#v10-ready-state', { timeout: 10000 });
+assert((await page.locator('#v10-ready-state').innerText()).startsWith('NOT READY'), 'not ready without OS repo');
+assert(await page.locator('#v10-readiness li.bad[data-code="OS_REPO"]').count() === 1, 'OS_REPO blocker');
+const offer = await page.locator('#v10-builder').innerText();
+assert(offer.includes('인터넷 빌드') && offer.includes('builder build --release v2.30.0') && offer.includes('--os ubuntu-24.04'), 'builder offer: ' + offer);
+await page.locator('#v10-builder').screenshot({ path: `${outDir}/sprint03-builder-offer.png` });
+(await import('node:child_process')).execFileSync('python3', ['-c',
+  'import sys; sys.path.insert(0,"tests"); from pathlib import Path; from test_sprint02_bundles import make_os_repo; make_os_repo(Path(sys.argv[1]))',
+  process.env.E2E_ASSETS]);
+await page.click('#v10-check');
+await page.waitForFunction(() => document.getElementById('v10-ready-state')?.textContent.startsWith('READY'), null, { timeout: 10000 }).catch(() => {});
 const ready = await page.locator('#v10-ready-state').innerText();
 assert(ready.startsWith('READY'), 'readiness: ' + ready + ' / ' + await page.locator('#v10-readiness').innerText());
 assert(await page.locator('#v10-ack-row').isVisible(), 'unverified release ack shown');
@@ -113,11 +124,11 @@ assert((await page.locator('#v10-bundle-state').innerText()).includes('READY · 
 await page.locator('#v10-panel').screenshot({ path: `${outDir}/sprint02-bundle.png` });
 const [bdl] = await Promise.all([page.waitForEvent('download'), page.locator('#v10-download').click()]);
 const bfile = `${outDir}/${bdl.suggestedFilename()}`; await bdl.saveAs(bfile);
-assert(/^playce-kube-.*-v2\.30\.0-BND-[A-Z0-9]+\.tar$/.test(bdl.suggestedFilename()), 'bundle filename ' + bdl.suggestedFilename());
+assert(/^playce-kube-prod-a-BND-[A-Z0-9]+\.tar$/.test(bdl.suggestedFilename()), 'bundle filename ' + bdl.suggestedFilename());
 const bsha = (await import('node:crypto')).createHash('sha256').update(fs.readFileSync(bfile)).digest('hex');
 assert((await page.locator('#v10-done, .v10-done').innerText()).includes(bsha), 'downloaded sha256 matches UI');
 assert(await page.locator('#v10-history tbody tr').count() >= 1, 'history row');
-step(`bundle: READY air-gap ${bdl.suggestedFilename()} (sha256 ${bsha.slice(0, 12)}…) downloaded`);
+step(`bundle: OS_REPO blocker + builder offer shown; after asset build READY air-gap ${bdl.suggestedFilename()} (sha256 ${bsha.slice(0, 12)}…) downloaded`);
 process.env.E2E_BUNDLE_FILE = bfile;
 fs.writeFileSync(`${outDir}/bundle-path.txt`, bfile);
 

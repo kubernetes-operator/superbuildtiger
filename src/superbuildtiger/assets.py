@@ -25,6 +25,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 ASSET_SCHEMA = "playce.superbuildtiger.asset-set/v1"
+OS_REPO_SCHEMA = "playce.superbuildtiger.os-repo/v1"
 REQUIRED_KINDS = ("engine-source", "runner-image", "offline-files", "cluster-images", "infra-images")
 _SAFE_SEG = re.compile(r"^[A-Za-z0-9._-]+$")
 _SHA = re.compile(r"^[0-9a-f]{64}$")
@@ -192,7 +193,41 @@ class AssetStore:
         s.verified = not problems
         return s
 
+    # --------------------------------------------------------------- OS repos
+    def list_os_repos(self, verify: bool = True) -> list[AssetSet]:
+        out = []
+        if not self.root or not self.root.is_dir():
+            return out
+        for mf in sorted(self.root.glob("os/*/*/os-repo-manifest.json")):
+            problems: list[str] = []
+            try:
+                m = json.loads(mf.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError) as exc:
+                out.append(AssetSet(mf.parent, {}, [f"manifest unreadable: {type(exc).__name__}"]))
+                continue
+            if m.get("schema") != OS_REPO_SCHEMA:
+                problems.append(f"unexpected manifest schema {m.get('schema')!r}")
+            if (m.get("os_key"), m.get("arch")) != tuple(mf.parent.parts[-2:]):
+                problems.append("manifest os_key/arch does not match its directory")
+            f = next((x for x in m.get("files", []) if x.get("kind") == "os-repo"), None)
+            if not f or f.get("path") != "repo.tar.gz" or not _SHA.match(str(f.get("sha256", ""))):
+                problems.append("os-repo file entry missing or malformed")
+            s = AssetSet(mf.parent, m, problems)
+            if verify:
+                self.verify(s)
+            out.append(s)
+        return out
+
+    def find_os_repo(self, os_key: str | None, arch: str) -> AssetSet | None:
+        s = next((r for r in self.list_os_repos(verify=False)
+                  if r.manifest.get("os_key") == os_key and r.manifest.get("arch") == arch), None)
+        return self.verify(s) if s else None
+
     def describe(self) -> dict:
         return {"assets_dir": str(self.root) if self.root else None,
                 "exists": bool(self.root and self.root.is_dir()),
-                "sets": [s.as_dict() for s in self.list_sets()]}
+                "sets": [s.as_dict() for s in self.list_sets()],
+                "os_repos": [{"os_key": r.manifest.get("os_key"), "arch": r.manifest.get("arch"),
+                              "format": r.manifest.get("format"), "verified": r.verified, "problems": r.problems,
+                              "package_files": r.manifest.get("package_files"), "total_size": r.total_size(),
+                              "created_at": r.manifest.get("created_at")} for r in self.list_os_repos()]}

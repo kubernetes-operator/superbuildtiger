@@ -49,7 +49,14 @@ Security model: binds to `127.0.0.1`/`localhost`/`::1` only, because the server 
 | GET | `/v1/bundles/{bundleId}` | Bundle record (`state`, `installable`, `filename`, `size`, `sha256`, `server_path`, `warnings`, `nodes`) |
 | GET | `/v1/bundles/{bundleId}/download` | Streams the archive (`.tar` air-gap / `.tar.gz` online), audited |
 
-Bundle contents: `install.sh` (verify / preflight / repo / deploy / all / status / reset), `bundle.env`, `inventory/<cluster>/hosts.yaml` + `group_vars` (k8s-cluster, addons, all, and air-gap `offline.yml` derived from the pinned release's own sample), `nodes.list`, `images.list`, `bundle-manifest.json`, `approved-design.json`, Korean `README.md`, `SHA256SUMS`, and for air-gap `assets/` (Kubespray source, runner image, offline files, cluster images, registry/nginx images). No SSH keys, passwords, kubeconfigs or tokens are included. The DB (`installer_bundles`) only allows `installable=1` together with `state=READY` and a SHA-256.
+| GET | `/v1/builder` | Builder status: `enabled` only when the server runs with `serve --builder` on an **internet-connected build host**; container runtime; recent jobs |
+| POST | `/v1/builder/jobs` | Admin. `{release, kube_version?, arch, os: [ubuntu-22.04\|ubuntu-24.04\|el8\|el9]}` → `202` job; collects the Kubespray asset set and offline OS repositories into the asset store. `422 BUILDER_DISABLED` when not enabled, `409 BUILDER_BUSY` while another job runs |
+| GET | `/v1/builder/jobs/{jobId}` | Job state (`RUNNING`/`SUCCEEDED`/`FAILED`/`CANCELLED`) and log tail |
+| POST | `/v1/builder/jobs/{jobId}/cancel` | Admin. Cancel a running job |
+
+`POST /v1/bundles` also accepts `cluster_ids` (one installer for several clusters of the same Site/Bastion; names = kubectl contexts must be unique, node IPs disjoint) and `bastion_os` (adds that OS repository so the installer can install podman on a Bastion that has no container runtime).
+
+Bundle contents (installer v2): `install.sh` → `installer/playce_installer.py` (interactive wizard: verify / repo / check / prepare / deploy / kubeconfig / status / contexts / reset), `installer/playbooks/prepare.yml`, `bundle.json` (Bastion, ports, asset sets, OS repos, clusters with nodes), `clusters/<name>/inventory/` (hosts.yaml, group_vars incl. air-gap `offline.yml` from the pinned release's sample with `files_repo=http://<bastion>:8080/offline-files`), `clusters/<name>/approved-design.json`, `bundle-manifest.json`, Korean `README.md`, `SHA256SUMS`, and for air-gap `assets/kubespray/<tag>/<arch>/k8s-<v>/…` and `assets/os/<key>/<arch>/repo.tar.gz`. No SSH keys, passwords, kubeconfigs or tokens are included. The DB (`installer_bundles`) only allows `installable=1` together with `state=READY` and a SHA-256.
 
 Sprint 01 job states: `DRAFT → VALIDATING → PLAN_ONLY_NOT_READY_FOR_INSTALL` or `BLOCKED` (validation errors or `UNSUPPORTED` capability). Processing is synchronous inside the request; the state history is still persisted. The database enforces `bundle_installable = 0` and forbids `VERIFIED`/`INSTALLABLE` states with `CHECK` constraints.
 

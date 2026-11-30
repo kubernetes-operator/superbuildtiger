@@ -969,7 +969,7 @@ if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',
 .v10-form{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:10px;margin-bottom:8px}.v10-form label{display:flex;flex-direction:column;font-size:12px;gap:4px}
 .v10-nodes input,.v10-nodes select{width:100%;box-sizing:border-box}.v10-nodes td{padding:4px 6px}
 .v10-checks{list-style:none;padding:0;margin:6px 0;font-size:12px;line-height:1.7}.v10-checks li.bad{color:#900}.v10-checks li.warn{color:#7a5a00}.v10-checks li.ok{color:#145a2a}
-.v10-stale{color:#900;margin:4px 0}.v10-done{border:1px solid #0b5;padding:10px;background:#f5fff8}
+.v10-stale{color:#900;margin:4px 0}.v10-multi{margin-top:10px;border-top:1px dashed #bbb;padding-top:8px}.v10-peer{display:block;font-size:13px;margin:4px 0}.v10-cl{border-left:3px solid #0b5;padding:4px 10px;margin:8px 0}.v10-done{border:1px solid #0b5;padding:10px;background:#f5fff8}
 @media(max-width:850px){.v10-nodes{display:block;overflow-x:auto}}
 </style>
 <script>
@@ -1213,8 +1213,10 @@ async function initBridge(){
   enableApiMode(info);
   try{API.session=await call('GET','/v1/auth/session');await afterLogin();}catch(e){if(e.status!==401)setStatus('세션 확인 실패: '+e.message,true);showLogin('');}
 }
-/* ---------------------------------------------------------------- installable bundle (Sprint 02, ADR 0006) */
+/* ---------------------------------------------------------------- installable bundle (Sprint 02/03, ADR 0006·0007) */
 const ROLE_OPTS=[['control-plane','Control Plane'],['worker','Worker'],['control-plane,worker','CP + Worker (통합)'],['infra','Infra'],['network','Network']];
+const OS_KEYS=[['ubuntu-24.04','Ubuntu 24.04'],['ubuntu-22.04','Ubuntu 22.04'],['el9','RHEL/Rocky 9'],['el8','RHEL/Rocky 8']];
+API.peers=new Set();API.bastionOs=null;API.builder=null;API.lastReadiness=null;
 function defaultNodes(x){
   const out=[],add=(n,prefix,roles)=>{for(let i=1;i<=(+n||0);i++)out.push({name:`${prefix}-${String(i).padStart(2,'0')}`,ip:'',roles});};
   const single=(+x.workers||0)===0&&(+x.networkNodes||0)===0&&(+x.infraNodes||0)===0;
@@ -1223,115 +1225,164 @@ function defaultNodes(x){
 }
 function bnNodes(x){if(!Array.isArray(x.installNodes)||!x.installNodes.length)x.installNodes=defaultNodes(x);return x.installNodes;}
 function fmtSize(n){if(!n&&n!==0)return '-';const u=['B','KiB','MiB','GiB','TiB'];let i=0;while(n>=1024&&i<4){n/=1024;i++;}return n.toFixed(i?1:0)+' '+u[i];}
+function osKeyOf(x){const s=(x.os||'').toLowerCase(),m=s.match(/(\d+)(\.\d+)?/);if(s.includes('ubuntu')&&m)return 'ubuntu-'+m[0];if(/(rocky|rhel|red hat|alma|oracle|centos)/.test(s)&&m)return 'el'+m[1];return null;}
+function peersOf(cl){const x=cl.spec;return clusters.filter(c=>c!==cl&&c.spec.customerId===x.customerId&&(c.spec.site||'')===(x.site||'')&&(c.spec.bastionRef||'')===(x.bastionRef||''));}
 function renderBundleInputs(){
   const box=el('v10-inputs');if(!box||!API.on)return;
   const cl=cluster(),x=cl.spec,nodes=bnNodes(x),bs=bastionOf(x),ro=readOnly(x);
-  const mode=x.installMode==='online'?'online':'airgap';
+  const mode=x.installMode==='online'?'online':'airgap',peers=peersOf(cl);
+  if(!API.bastionOs)API.bastionOs=osKeyOf(x)||'ubuntu-24.04';
   box.innerHTML=`<div class="v10-form">
-    <label>설치 방식<select id="v10-mode" ${ro?'disabled':''}><option value="airgap" ${mode==='airgap'?'selected':''}>Air-gap · 오프라인 자산 포함</option><option value="online" ${mode==='online'?'selected':''}>Online · 설치 시 인터넷 사용</option></select></label>
+    <label>설치 방식<select id="v10-mode" ${ro?'disabled':''}><option value="airgap" ${mode==='airgap'?'selected':''}>Air-gap · 저장소·이미지·OS 패키지 포함</option><option value="online" ${mode==='online'?'selected':''}>Online · 설치 시 인터넷 사용</option></select></label>
     <label>SSH 사용자 (sudo)<input id="v10-ssh" value="${h(x.sshUser||'').replace('미정','')}" placeholder="예: playce" ${ro?'disabled':''}></label>
-    <label>Bastion IP / FQDN ${bs?'':'<small>(공용 Bastion 미지정)</small>'}<input id="v10-bastion" value="${bs&&bs.host?h(bs.host):''}" placeholder="${bs?'예: 10.0.0.5':'00 고객·사업 관리에서 공용 Bastion 지정'}" ${(!bs||ro)?'disabled':''}></label>
+    <label>Deploy 서버(Bastion) IP / FQDN ${bs?'':'<small>(공용 Bastion 미지정)</small>'}<input id="v10-bastion" value="${bs&&bs.host?h(bs.host):''}" placeholder="${bs?'예: 10.0.0.5':'00 고객·사업 관리에서 공용 Bastion 지정'}" ${(!bs||ro)?'disabled':''}></label>
+    <label>Bastion OS (podman 오프라인 설치용)<select id="v10-bos">${OS_KEYS.map(([v,l])=>`<option value="${v}" ${API.bastionOs===v?'selected':''}>${l}</option>`).join('')}</select></label>
   </div>
+  <div class="small">노드 OS: <b>${h(x.os)}</b> (${h(osKeyOf(x)||'오프라인 저장소 미지원 OS')}) · 아키텍처 ${h(x.arch)}</div>
   <table class="table v10-nodes"><thead><tr><th>#</th><th>노드 이름 (hostname)</th><th>IP (SSH 접속)</th><th>역할</th><th></th></tr></thead><tbody>
   ${nodes.map((n,i)=>`<tr><td>${i+1}</td><td><input data-v10-name="${i}" value="${h(n.name).replace('미정','')}" ${ro?'disabled':''}></td><td><input data-v10-ip="${i}" value="${h(n.ip).replace('미정','')}" placeholder="10.0.0.${11+i}" ${ro?'disabled':''}></td>
    <td><select data-v10-role="${i}" ${ro?'disabled':''}>${ROLE_OPTS.map(([v,l])=>`<option value="${v}" ${(n.roles||[]).join(',')===v?'selected':''}>${l}</option>`).join('')}</select></td>
    <td><button type="button" class="btn small" data-v10-del="${i}" ${ro?'disabled':''}>삭제</button></td></tr>`).join('')}
   </tbody></table>
   <div class="v9-row"><button type="button" class="btn small" id="v10-add" ${ro?'disabled':''}>노드 추가</button><button type="button" class="btn small" id="v10-reset" ${ro?'disabled':''}>설계 노드 수(CP ${h(x.cp)} · Worker ${h(x.workers)})로 다시 채우기</button>
-   <span class="small">SSH 키·비밀번호는 입력하지 않습니다. 설치 현장에서 <code>SSH_KEY=경로</code>로 지정합니다.</span></div>`;
+   <span class="small">SSH 키·비밀번호는 입력하지 않습니다. 현장 인스톨러가 Bastion에서 키를 선택·생성하고 접속을 테스트합니다.</span></div>
+  <div class="v10-multi"><b>같은 번들에 함께 넣을 클러스터</b> <span class="small">(같은 현장·같은 Bastion · 각 클러스터는 12단계 확정과 노드 입력 필요 · 설치 후 Bastion에서 <code>kubectl config use-context &lt;이름&gt;</code>으로 전환)</span>
+   ${peers.length?peers.map(p=>`<label class="v10-peer"><input type="checkbox" data-v10-peer="${h(p.uid)}" ${API.peers.has(p.uid)?'checked':''}> ${h(p.spec.cluster)} <span class="small">${p.done.has(11)?'확정':'미확정'} · 노드 ${(p.spec.installNodes||[]).filter(n=>n.ip).length}/${(+p.spec.cp||0)+(+p.spec.workers||0)+(+p.spec.networkNodes||0)+(+p.spec.infraNodes||0)} IP 입력</span></label>`).join(''):'<div class="small">같은 현장·Bastion의 다른 클러스터가 없습니다.</div>'}</div>`;
   const touch=()=>{bundleDirty();scheduleSync();};
   el('v10-mode').onchange=e=>{x.installMode=e.target.value;touch();};
   el('v10-ssh').oninput=e=>{x.sshUser=e.target.value.trim();touch();};
+  el('v10-bos').onchange=e=>{API.bastionOs=e.target.value;bundleDirty();};
   if(bs)el('v10-bastion').oninput=e=>{bs.host=e.target.value.trim();x.bastionHost=bs.host;touch();};
   box.querySelectorAll('[data-v10-name]').forEach(i=>i.oninput=e=>{nodes[+e.target.dataset.v10Name].name=e.target.value.trim();touch();});
   box.querySelectorAll('[data-v10-ip]').forEach(i=>i.oninput=e=>{nodes[+e.target.dataset.v10Ip].ip=e.target.value.trim();touch();});
   box.querySelectorAll('[data-v10-role]').forEach(i=>i.onchange=e=>{nodes[+e.target.dataset.v10Role].roles=e.target.value.split(',');touch();});
   box.querySelectorAll('[data-v10-del]').forEach(b=>b.onclick=e=>{nodes.splice(+e.target.dataset.v10Del,1);renderBundleInputs();touch();});
+  box.querySelectorAll('[data-v10-peer]').forEach(c=>c.onchange=e=>{e.target.checked?API.peers.add(e.target.dataset.v10Peer):API.peers.delete(e.target.dataset.v10Peer);bundleDirty();});
   el('v10-add').onclick=()=>{nodes.push({name:`wk-${String(nodes.filter(n=>n.roles.includes('worker')).length+1).padStart(2,'0')}`,ip:'',roles:['worker']});renderBundleInputs();touch();};
   el('v10-reset').onclick=()=>{x.installNodes=defaultNodes(x);renderBundleInputs();touch();};
 }
 function bundleDirty(){const r=el('v10-readiness');if(r&&r.dataset.fresh){r.dataset.fresh='';r.insertAdjacentHTML('afterbegin','<div class="small v10-stale">입력이 바뀌었습니다. 다시 점검하세요.</div>');}el('v10-build').disabled=true;}
-async function flushSave(){
-  const cl=cluster();clearTimeout(API.timer);await API.chain;
-  const r=await saveCluster(cl);API.sigs[r.imp.cluster_id]=API.sigs[cl.uid]=sigOf(cl);
-  if(r.imp.cluster_id!==cl.uid)await reloadWorkspace(r.imp.cluster_id);
-  return r;
+function selectedClusters(){const cl=cluster();return [cl,...peersOf(cl).filter(p=>API.peers.has(p.uid))];}
+async function flushSaveAll(){
+  clearTimeout(API.timer);await API.chain;const ids=[];let reload=false;
+  for(const c of selectedClusters()){const r=await saveCluster(c);API.sigs[r.imp.cluster_id]=API.sigs[c.uid]=sigOf(c);ids.push({cl:c,id:r.imp.cluster_id,rev:r.draft.revision});if(r.imp.cluster_id!==c.uid)reload=true;}
+  if(reload){const cur=ids[0].id;await reloadWorkspace(cur);API.peers=new Set(ids.slice(1).map(i=>i.id));}
+  return ids;
 }
-function renderReadiness(rd){
-  const box=el('v10-readiness');if(!box)return;
+function checksHtml(rd){
   const icon=c=>c.ok?(c.severity==='warning'?'⚠':'✔'):(c.severity==='blocker'?'✖':'⚠');
-  box.dataset.fresh='1';
-  box.innerHTML=`<div class="v9-row"><span class="v9-state ${rd.ready?'':'blocked'}" id="v10-ready-state">${rd.ready?'READY · 생성 가능':'NOT READY · '+rd.blockers.length+'건 해결 필요'}</span>
-    <span class="small">Kubespray ${h(rd.engine_release)} · Kubernetes ${h(rd.kubernetes_version)} · ${rd.mode==='airgap'?'Air-gap':'Online'} · 설계 rev ${h(rd.spec_revision)}</span></div>
-   <ul class="v10-checks">${rd.checks.map(c=>`<li class="${c.ok?(c.severity==='warning'?'warn':'ok'):'bad'}" data-code="${h(c.code)}"><b>${icon(c)}</b> <code>${h(c.code)}</code> ${h(c.message)}</li>`).join('')}</ul>
-   ${rd.asset_set?`<div class="small">오프라인 자산: ${h(rd.asset_set.release)} / ${h(rd.asset_set.arch)} / K8s ${h(rd.asset_set.kubernetes_version)} · ${fmtSize(rd.asset_set.total_size)} · 이미지 ${rd.asset_set.image_count}개 · 파일 ${rd.asset_set.offline_file_count}개</div>`:''}`;
-  const ack=el('v10-ack-row');ack.style.display=rd.requires_unverified_release_ack?'flex':'none';
-  el('v10-build').disabled=!rd.ready||readOnly(cluster().spec);
+  return `<ul class="v10-checks">${rd.checks.map(c=>`<li class="${c.ok?(c.severity==='warning'?'warn':'ok'):'bad'}" data-code="${h(c.code)}"><b>${icon(c)}</b> <code>${h(c.code)}</code> ${h(c.message)}</li>`).join('')}</ul>`;
+}
+function renderReadiness(list){
+  const box=el('v10-readiness');if(!box)return;box.dataset.fresh='1';
+  const ready=list.every(x=>x.rd.ready),nb=list.reduce((a,x)=>a+x.rd.blockers.length,0);
+  box.innerHTML=`<div class="v9-row"><span class="v9-state ${ready?'':'blocked'}" id="v10-ready-state">${ready?'READY · 생성 가능':'NOT READY · '+nb+'건 해결 필요'}</span><span class="small">클러스터 ${list.length}개 · ${list[0].rd.mode==='airgap'?'Air-gap':'Online'}</span></div>
+   ${list.map(({name,rd})=>`<div class="v10-cl"><b>${h(name)}</b> <span class="small">Kubespray ${h(rd.engine_release)} · Kubernetes ${h(rd.kubernetes_version)} · OS ${h(rd.os_key)} · 설계 rev ${h(rd.spec_revision)}</span>${checksHtml(rd)}
+   ${rd.asset_set?`<div class="small">오프라인 자산: ${h(rd.asset_set.release)} / ${h(rd.asset_set.arch)} / K8s ${h(rd.asset_set.kubernetes_version)} · ${fmtSize(rd.asset_set.total_size)} · 이미지 ${rd.asset_set.image_count}개 · 파일 ${rd.asset_set.offline_file_count}개</div>`:''}</div>`).join('')}`;
+  el('v10-ack-row').style.display=list.some(x=>x.rd.requires_unverified_release_ack)?'flex':'none';
+  el('v10-build').disabled=!ready||readOnly(cluster().spec);
+  renderBuilderOffer(list);
 }
 async function checkReadiness(){
-  const cl=cluster();if(!cl.done.has(11)){setBundleStatus('12단계 설계를 먼저 확정하세요.',true);return null;}
+  const sel=selectedClusters(),notDone=sel.filter(c=>!c.done.has(11));
+  if(notDone.length){setBundleStatus('12단계 설계를 먼저 확정하세요: '+notDone.map(c=>c.spec.cluster).join(', '),true);return null;}
   setBundleStatus('서버에 저장 후 준비 상태 점검 중…');
-  try{const r=await flushSave();
-    const rd=await call('GET',`/v1/clusters/${encodeURIComponent(r.imp.cluster_id)}/bundle-readiness?mode=${cluster().spec.installMode==='online'?'online':'airgap'}`);
-    renderReadiness(rd);setBundleStatus(rd.ready?'모든 필수 조건 충족. 설치 번들을 생성할 수 있습니다.':'필수 조건을 해결한 뒤 다시 점검하세요.',!rd.ready);return rd;
+  try{const ids=await flushSaveAll();const m=cluster().spec.installMode==='online'?'online':'airgap';
+    const list=[];for(const i of ids){const rd=await call('GET',`/v1/clusters/${encodeURIComponent(i.id)}/bundle-readiness?mode=${m}`);list.push({name:i.cl.spec.cluster,id:i.id,rd});}
+    API.lastReadiness=list;renderReadiness(list);const ready=list.every(x=>x.rd.ready);
+    setBundleStatus(ready?'모든 필수 조건 충족. 설치 번들을 생성할 수 있습니다.':'필수 조건을 해결한 뒤 다시 점검하세요.',!ready);return list;
   }catch(e){setBundleStatus('점검 실패: '+e.message,true);return null;}
+}
+/* ---- builder (internet build environment) */
+function renderBuilderOffer(list){
+  const box=el('v10-builder');if(!box)return;
+  const missing=list.some(x=>x.rd.blockers.some(b=>b.code==='OFFLINE_ASSETS'||b.code==='OS_REPO'));
+  if(!missing){box.innerHTML='';return;}
+  const b=API.builder,admin=API.session&&API.session.role==='admin';
+  const reqs=[...new Map(list.map(x=>[`${x.rd.engine_release}|${x.rd.kubernetes_version}`,x.rd])).values()];
+  const oss=[...new Set(list.map(x=>x.rd.os_key).filter(Boolean).concat(API.bastionOs?[API.bastionOs]:[]))];
+  box.innerHTML=`<div class="notice"><b>오프라인 자산이 없습니다 → 인터넷 빌드 필요</b>
+   <div class="small">빌드는 인터넷이 되는 환경에서 Kubespray 소스·실행 이미지·바이너리·클러스터 이미지·OS 패키지(의존성 포함)를 수집해 자산 저장소에 넣습니다. 수 GB를 내려받습니다.</div>
+   <div class="small">필요: ${reqs.map(r=>`Kubespray ${h(r.engine_release)} / K8s ${h(r.kubernetes_version)}`).join(', ')} · OS 저장소 ${oss.map(h).join(', ')} · ${h(cluster().spec.arch||'amd64')}</div>
+   ${b&&b.enabled?(admin?`<div class="v9-row"><button type="button" class="btn v8-strong" id="v10-build-assets">인터넷 빌드 실행 (자산 수집)</button><span class="small">빌드 서버 런타임: ${h(b.runtime)}</span></div>`:'<div class="small">빌드 실행은 admin 권한이 필요합니다.</div>')
+     :`<div class="small">이 서버는 빌드가 비활성입니다. 인터넷 빌드 환경에서 실행하세요:</div><pre class="v8-log">${reqs.map(r=>`PYTHONPATH=src python3 -m superbuildtiger.cli builder build --release ${h(r.engine_release)} --kube-version ${h(r.kubernetes_version)} --arch ${h(cluster().spec.arch||'amd64')} ${oss.map(o=>'--os '+h(o)).join(' ')}`).join('\n')}
+# 또는 빌드 서버를 --builder 로 기동하면 이 화면에서 실행할 수 있습니다</pre>`}
+   <div id="v10-build-job"></div></div>`;
+  const btn=el('v10-build-assets');
+  if(btn)btn.onclick=async()=>{btn.disabled=true;
+    try{for(const r of reqs){const j=await call('POST','/v1/builder/jobs',{release:r.engine_release,kube_version:r.kubernetes_version,arch:cluster().spec.arch||'amd64',os:oss});
+        const fin=await pollBuild(j.job_id);if(fin.state!=='SUCCEEDED')throw Error('빌드 '+fin.state+': '+(fin.error||''));}
+      setBundleStatus('자산 빌드 완료. 다시 점검합니다.');await checkReadiness();
+    }catch(e){setBundleStatus('빌드 실패: '+e.message,true);btn.disabled=false;}};
+}
+async function pollBuild(id){
+  for(;;){const j=await call('GET','/v1/builder/jobs/'+encodeURIComponent(id));
+    const box=el('v10-build-job');if(box)box.innerHTML=`<div class="v9-row"><span class="v9-state ${j.state==='FAILED'?'blocked':''}" id="v10-build-job-state">${h(j.state)}</span><span class="small">${h(j.job_id)} · ${h(j.request.release)} / K8s ${h(j.request.kube_version)} / ${h((j.request.os||[]).join(','))}</span></div><pre class="v8-log" style="max-height:220px;overflow:auto">${(j.log_tail||[]).slice(-40).map(h).join('\n')}</pre>`;
+    if(j.state!=='RUNNING')return j;await new Promise(r=>setTimeout(r,2000));}
 }
 function setBundleStatus(t,bad){const s=el('v10-status');if(s){s.textContent=t;s.style.color=bad?'#900':'';}}
 function renderBundle(b){
   const box=el('v10-result');if(!box)return;
-  const name=b.filename||'';
+  const name=b.filename||'',dir=name.replace(/-BND-[A-Z0-9]+\.tar(\.gz)?$/,''),first=(b.clusters[0]||{}).name;
   box.innerHTML=`<div class="v10-done"><div class="v9-row"><span class="v9-state" id="v10-bundle-state">${h(b.state)} · installable=${b.installable}</span><span class="small">${h(b.bundle_id)} · ${h(b.created_at)} · ${h(b.created_by)}</span></div>
    <div class="v9-grid">
     <div><b>파일</b></div><div><code id="v10-filename">${h(name)}</code> (${fmtSize(b.size)})</div>
     <div><b>SHA-256</b></div><div><code style="word-break:break-all">${h(b.sha256)}</code></div>
     <div><b>서버 경로 (복사용)</b></div><div><code style="word-break:break-all">${h(b.server_path)}</code></div>
-    <div><b>구성</b></div><div>Kubespray ${h(b.engine_release)} · K8s ${h(b.kubernetes_version)} · ${b.mode==='airgap'?'Air-gap (자산 포함)':'Online'} · 노드 ${b.nodes.length}대 · 설계 rev ${h(b.spec_revision)}</div>
+    <div><b>클러스터</b></div><div>${b.clusters.map(c=>`<b>${h(c.name)}</b> (Kubespray ${h(c.engine_release)} · K8s ${h(c.kube_version)} · 노드 ${c.nodes.length})`).join('<br>')}</div>
+    <div><b>방식</b></div><div>${b.mode==='airgap'?'Air-gap (저장소·레지스트리·OS 패키지 포함)':'Online'}</div>
    </div>
    <div class="v9-row"><a class="btn v8-strong" id="v10-download" href="${h(b.links.download)}" download="${h(name)}">설치 번들 다운로드</a>
-    <button type="button" class="btn" id="v10-copy">복사 명령 복사</button></div>
-   <pre class="v8-log" id="v10-howto"># 1) 번들을 설치 현장의 Bastion으로 복사 (예: scp)
+    <button type="button" class="btn" id="v10-copy">설치 명령 복사</button></div>
+   <pre class="v8-log" id="v10-howto"># 1) 번들을 Air-gap 현장의 Deploy 서버(Bastion)로 반입 (USB/scp 등)
 scp ${h(b.server_path)} USER@BASTION:/opt/
-# 2) Bastion에서
-cd /opt && tar -xf ${h(name)} && cd ${h(name.replace(/-BND-[A-Z0-9]+\.tar(\.gz)?$/,''))}
-./install.sh verify
-SSH_KEY=~/.ssh/id_rsa ./install.sh all     # preflight → ${b.mode==='airgap'?'repo → ':''}deploy</pre>
-   ${b.warnings&&b.warnings.length?`<div class="notice"><b>설치 전 확인</b><ul class="v9-list">${b.warnings.map(w=>`<li>${h(w.message)}</li>`).join('')}</ul></div>`:''}</div>`;
+# 2) Bastion에서 (root) — 대화형 설치: 검증 → 저장소·레지스트리 → 설정 확인 → 접속 테스트 → 노드 준비·튜닝 → 클러스터 설치 → kubeconfig
+cd /opt && tar -xf ${h(name)} && cd ${h(dir)}
+sudo ./install.sh
+# 3) 설치 후 클러스터 전환
+kubectl config get-contexts
+kubectl config use-context ${h(first)}</pre>
+   ${b.warnings&&b.warnings.length?`<div class="notice"><b>설치 전 확인</b><ul class="v9-list">${b.warnings.map(w=>`<li>${w.cluster?'['+h(w.cluster)+'] ':''}${h(w.message)}</li>`).join('')}</ul></div>`:''}</div>`;
   el('v10-copy').onclick=async()=>{try{await navigator.clipboard.writeText(el('v10-howto').textContent);setBundleStatus('설치 명령을 클립보드에 복사했습니다.');}catch(e){setBundleStatus('클립보드 복사 불가 — 아래 명령을 직접 선택해 복사하세요.',true);}};
 }
 async function refreshBundleHistory(){
   const box=el('v10-history');if(!box||!API.on)return;const cl=cluster();
   if(!isServerId(cl.uid,'CLU')){box.innerHTML='';return;}
   try{const r=await call('GET',`/v1/clusters/${encodeURIComponent(cl.uid)}/bundles`);
-    box.innerHTML=r.items.length?`<table class="table"><thead><tr><th>번들</th><th>생성</th><th>구성</th><th>크기</th><th></th></tr></thead><tbody>${r.items.map(b=>`<tr><td><code>${h(b.bundle_id)}</code><br><span class="small">${h(b.state)}</span></td><td>${h(b.created_at)}<br><span class="small">${h(b.created_by)} · rev ${h(b.spec_revision)}</span></td><td>${h(b.engine_release)} · K8s ${h(b.kubernetes_version)} · ${h(b.mode)}</td><td>${fmtSize(b.size)}</td><td>${b.file_present?`<a class="btn small" href="${h(b.links.download)}" download="${h(b.filename)}">다운로드</a>`:'<span class="small">파일 없음</span>'}</td></tr>`).join('')}</tbody></table>`:'<div class="small">아직 생성한 번들이 없습니다.</div>';
+    box.innerHTML=r.items.length?`<table class="table"><thead><tr><th>번들</th><th>생성</th><th>클러스터</th><th>크기</th><th></th></tr></thead><tbody>${r.items.map(b=>`<tr><td><code>${h(b.bundle_id)}</code><br><span class="small">${h(b.state)} · ${h(b.mode)}</span></td><td>${h(b.created_at)}<br><span class="small">${h(b.created_by)}</span></td><td>${b.clusters.map(c=>h(c.name)+' ('+h(c.engine_release)+' · K8s '+h(c.kube_version)+')').join('<br>')}</td><td>${fmtSize(b.size)}</td><td>${b.file_present?`<a class="btn small" href="${h(b.links.download)}" download="${h(b.filename)}">다운로드</a>`:'<span class="small">파일 없음</span>'}</td></tr>`).join('')}</tbody></table>`:'<div class="small">아직 생성한 번들이 없습니다.</div>';
   }catch(e){box.innerHTML=`<div class="small">이력 조회 실패: ${h(e.message)}</div>`;}
 }
 async function buildBundle(){
-  const rd=await checkReadiness();if(!rd||!rd.ready)return;
-  if(rd.requires_unverified_release_ack&&!el('v10-ack').checked){setBundleStatus('Playce 검증 전 릴리스 사용 승인에 체크하세요.',true);return;}
+  const list=await checkReadiness();if(!list||!list.every(x=>x.rd.ready))return;
+  if(list.some(x=>x.rd.requires_unverified_release_ack)&&!el('v10-ack').checked){setBundleStatus('Playce 검증 전 릴리스 사용 승인에 체크하세요.',true);return;}
   const btn=el('v10-build');btn.disabled=true;
-  setBundleStatus(rd.mode==='airgap'?'설치 번들 생성 중… (오프라인 자산을 묶는 중이라 크기에 따라 수 분 걸릴 수 있습니다)':'설치 번들 생성 중…');
-  try{const b=await call('POST','/v1/bundles',{cluster_id:cluster().uid,mode:rd.mode,spec_revision:rd.spec_revision,accept_unverified_release:el('v10-ack').checked});
+  setBundleStatus(list[0].rd.mode==='airgap'?'설치 번들 생성 중… (오프라인 자산을 묶는 중이라 크기에 따라 수 분 걸릴 수 있습니다)':'설치 번들 생성 중…');
+  try{const body={cluster_ids:list.map(x=>x.id),mode:list[0].rd.mode,bastion_os:API.bastionOs,accept_unverified_release:el('v10-ack').checked};
+    if(list.length===1)body.spec_revision=list[0].rd.spec_revision;else body.spec_revisions=Object.fromEntries(list.map(x=>[x.id,x.rd.spec_revision]));
+    const b=await call('POST','/v1/bundles',body);
     renderBundle(b);setBundleStatus(`설치 번들 생성 완료 (${b.bundle_id}). 다운로드하거나 서버 경로에서 복사하세요.`);refreshBundleHistory();
   }catch(e){
-    if(e.data&&e.data.error==='BUNDLE_NOT_READY'&&e.data.details){renderReadiness({...e.data.details,engine_release:rd.engine_release,spec_revision:rd.spec_revision});}
+    if(e.data&&e.data.error==='BUNDLE_NOT_READY'&&e.data.details){const bc=e.data.details.bundle_checks||[];el('v10-readiness').insertAdjacentHTML('beforeend',`<div class="v10-cl"><b>번들 공통 점검</b>${checksHtml({checks:bc})}</div>`);}
     setBundleStatus('생성 실패: '+e.message,true);
   }finally{btn.disabled=false;}
 }
 function addBundlePanel(){
   const anchor=el('v9-api-panel');if(!anchor||el('v10-panel'))return;
-  anchor.insertAdjacentHTML('beforebegin',`<div class="v9-panel v10-panel" id="v10-panel"><div class="between"><h2>설치 번들 생성 (현장 설치용)</h2><span class="tag dark">INSTALLABLE · Kubespray</span></div>
-   <p class="small">12단계에서 확정한 설계로 <b>현장에서 그대로 실행할 수 있는 설치 번들</b>(Kubespray 인벤토리·설정, install.sh, 설치 가이드, 체크섬, Air-gap 자산)을 만듭니다. 이 서버는 설치를 실행하지 않습니다. 번들을 내려받거나 복사해 현장 Bastion에서 <code>./install.sh</code>로 설치합니다.</p>
+  anchor.insertAdjacentHTML('beforebegin',`<div class="v9-panel v10-panel" id="v10-panel"><div class="between"><h2>설치 번들 생성 (Air-gap 현장 설치용)</h2><span class="tag dark">INSTALLABLE · Kubespray</span></div>
+   <p class="small">확정 설계로 <b>Air-gap 현장에서 그대로 기동되는 인스톨러</b>를 만듭니다. 현장 Deploy 서버(Bastion)에서 <code>sudo ./install.sh</code>를 실행하면 대화형 CLI가 저장소·레지스트리 구성 → 설정 확인 → IP·접속 테스트 → 패키지 설치·튜닝 → 클러스터 설치 → kubeconfig 병합 순으로 진행합니다. 이 서버는 어떤 시스템에도 설치를 실행하지 않습니다.</p>
    <h3>1. 설치 대상</h3><div id="v10-inputs"></div>
    <h3>2. 준비 상태 점검</h3><div class="v9-row"><button type="button" class="btn" id="v10-check">준비 상태 점검</button><span class="small" id="v10-status">설치 대상을 입력한 뒤 점검하세요.</span></div>
-   <div id="v10-readiness"></div>
+   <div id="v10-readiness"></div><div id="v10-builder"></div>
    <div class="v9-row" id="v10-ack-row" style="display:none"><label><input type="checkbox" id="v10-ack"> 선택한 Kubespray 릴리스가 <b>Playce 검증 전</b>(upstream 릴리스)임을 확인하고 사용을 승인합니다.</label></div>
    <h3>3. 생성 · 다운로드</h3><div class="v9-row"><button type="button" class="btn v8-strong" id="v10-build" disabled>설치 번들 생성</button></div>
    <div id="v10-result"></div>
    <h3>생성 이력</h3><div id="v10-history"></div></div>`);
   el('v10-check').onclick=checkReadiness;el('v10-build').onclick=buildBundle;
 }
-function showBundlePanel(){if(!API.on)return;addBundlePanel();renderBundleInputs();refreshBundleHistory();
-  const cl=cluster();el('v10-build').disabled=true;el('v10-readiness').innerHTML='';el('v10-result').innerHTML='';
+async function showBundlePanel(){if(!API.on)return;addBundlePanel();
+  try{API.builder=await call('GET','/v1/builder');}catch(e){API.builder=null;}
+  renderBundleInputs();refreshBundleHistory();
+  const cl=cluster();el('v10-build').disabled=true;el('v10-readiness').innerHTML='';el('v10-result').innerHTML='';el('v10-builder').innerHTML='';
   setBundleStatus(cl.done.has(11)?'설치 대상을 입력한 뒤 점검하세요.':'12단계 설계를 확정하면 생성할 수 있습니다.',!cl.done.has(11));}
 window.PlayceV09={api:API,saveCluster,apiBuild,syncNow,reloadWorkspace,checkReadiness,buildBundle};
 if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',initBridge);else initBridge();

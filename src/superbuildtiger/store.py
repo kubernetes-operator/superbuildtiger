@@ -899,34 +899,62 @@ class Store:
         return out
 
     def create_bundle(self, p: Principal, body: dict) -> dict:
-        if not isinstance(body, dict) or not isinstance(body.get("cluster_id"), str):
-            raise Invalid("cluster_id required")
+        """One installer bundle for one or more clusters of the same site/Bastion (ADR 0006/0007)."""
+        if not isinstance(body, dict):
+            raise Invalid("body must be object")
+        ids = body.get("cluster_ids") or ([body["cluster_id"]] if isinstance(body.get("cluster_id"), str) else [])
+        if not ids or not all(isinstance(x, str) for x in ids) or len(set(ids)) != len(ids) or len(ids) > 20:
+            raise Invalid("cluster_id or cluster_ids (unique, max 20) required")
         if self.bundles_dir is None:
             raise Invalid("bundle output directory not configured", code="BUNDLES_NOT_CONFIGURED")
-        cluster_id = body["cluster_id"]
-        cl = self._scoped(p, "clusters", cluster_id, "cluster", write=True)
         accept = body.get("accept_unverified_release") is True
-        draft, design, spec, line, rd = self._bundle_inputs(p, cluster_id, body.get("spec_revision"), body.get("mode"), accept)
-        if not rd.ready:
-            raise Conflict("bundle readiness checks failed", code="BUNDLE_NOT_READY", details=rd.as_dict())
+        mode = body.get("mode")
+        rows, items, failing = [], [], {}
+        for i, cid in enumerate(ids):
+            cl = self._scoped(p, "clusters", cid, "cluster", write=True)
+            rev = body.get("spec_revision") if len(ids) == 1 else (body.get("spec_revisions") or {}).get(cid)
+            draft, design, spec, line, rd = self._bundle_inputs(p, cid, rev, mode, accept)
+            mode = mode or rd.mode
+            rows.append(cl)
+            if not rd.ready:
+                failing[cid] = rd.as_dict()
+            else:
+                items.append(bundle_mod.ClusterInput(spec, design, draft["revision"], rd, line))
+        bastion_os = body.get("bastion_os") or (items[0].readiness.os_key if items else None)
+        if bastion_os is not None and bastion_os not in bundle_mod.OS_TARGETS:
+            raise Invalid(f"bastion_os must be one of {', '.join(bundle_mod.OS_TARGETS)}")
+        bchecks = bundle_mod.check_bundle(items, mode, bastion_os, self.assets) if items else []
+        bfail = [c.as_dict() for c in bchecks if c.severity == "blocker" and not c.ok]
+        if failing or bfail:
+            raise Conflict("bundle readiness checks failed", code="BUNDLE_NOT_READY",
+                           details={"clusters": failing, "bundle_checks": [c.as_dict() for c in bchecks],
+                                    "blockers": bfail + [b for d in failing.values() for b in d["blockers"]]})
         bid = "BND-" + uuid.uuid4().hex[:12].upper()
+        bastion_repo = self.assets.find_os_repo(bastion_os, items[0].spec["cluster"].get("arch") or "amd64") \
+            if mode == "airgap" and bastion_os else None
         state, err, built = "READY", None, None
         try:
-            built = bundle_mod.build_bundle(bundle_id=bid, spec=spec, design=design, revision=draft["revision"],
-                                            readiness=rd, release_line=line, out_dir=self.bundles_dir / bid,
-                                            created_by=p.id, accept_unverified_release=accept)
+            built = bundle_mod.build_bundle(bundle_id=bid, items=items, mode=mode, bastion_os=bastion_os,
+                                            out_dir=self.bundles_dir / bid, created_by=p.id,
+                                            accept_unverified_release=accept, label=body.get("label"),
+                                            bastion_repo=bastion_repo)
         except (OSError, ValueError, KeyError) as exc:
             state, err = "FAILED", f"{type(exc).__name__}: {exc}"
+        first = items[0]
+        readiness = {"clusters": {it.spec["cluster"]["id"]: it.readiness.as_dict() for it in items},
+                     "bundle_checks": [c.as_dict() for c in bchecks]}
         with self._tx() as conn:
             conn.execute(
                 "INSERT INTO installer_bundles(id, cluster_id, customer_id, spec_revision, mode, engine, engine_release, kubernetes_version, state, installable, filename, size, sha256, manifest_json, readiness_json, error, unverified_release_accepted, created_by, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                (bid, cluster_id, cl["customer_id"], draft["revision"], rd.mode, "kubespray", line["tag"], rd.kubernetes_version,
-                 state, 1 if built else 0, built.filename if built else None, built.size if built else None,
-                 built.sha256 if built else None, json.dumps(built.manifest, ensure_ascii=False) if built else None,
-                 json.dumps(rd.as_dict(), ensure_ascii=False), err, 1 if accept else 0, p.id, _now()))
-            self.audit(p, "bundle_create", "cluster", cluster_id, customer_id=cl["customer_id"], conn=conn,
-                       detail={"bundle_id": bid, "state": state, "mode": rd.mode, "revision": draft["revision"],
-                               "engine_release": line["tag"], "unverified_release_accepted": accept})
+                (bid, ids[0], rows[0]["customer_id"], first.revision, mode, "kubespray", first.release_line["tag"],
+                 first.readiness.kubernetes_version, state, 1 if built else 0, built.filename if built else None,
+                 built.size if built else None, built.sha256 if built else None,
+                 json.dumps(built.manifest, ensure_ascii=False) if built else None,
+                 json.dumps(readiness, ensure_ascii=False), err, 1 if accept else 0, p.id, _now()))
+            for cl in rows:
+                self.audit(p, "bundle_create", "cluster", cl["id"], customer_id=cl["customer_id"], conn=conn,
+                           detail={"bundle_id": bid, "state": state, "mode": mode, "clusters": ids,
+                                   "unverified_release_accepted": accept})
         return self.get_bundle(p, bid)
 
     def _bundle_row(self, p: Principal, bid: str) -> dict:
@@ -948,7 +976,9 @@ class Store:
             "server_path": str(path.resolve()) if path else None,
             "file_present": bool(path and path.is_file()),
             "warnings": (manifest or {}).get("warnings", []),
-            "nodes": (manifest or {}).get("nodes", []),
+            "clusters": [{"name": c["name"], "cluster_id": c["cluster_id"], "engine_release": c["engine_release"],
+                          "kube_version": c.get("kube_version"), "nodes": c["nodes"]} for c in (manifest or {}).get("clusters", [])],
+            "nodes": [n for c in (manifest or {}).get("clusters", []) for n in c["nodes"]],
             "created_by": b["created_by"], "created_at": b["created_at"],
             "links": {"self": f"/v1/bundles/{b['id']}", "download": f"/v1/bundles/{b['id']}/download"},
         }
@@ -959,7 +989,8 @@ class Store:
     def list_bundles(self, p: Principal, cluster_id: str) -> list[dict]:
         self._scoped(p, "clusters", cluster_id, "cluster")
         return [self._bundle_view(dict(r)) for r in
-                self._q("SELECT * FROM installer_bundles WHERE cluster_id=? ORDER BY created_at DESC", (cluster_id,))]
+                self._q("SELECT * FROM installer_bundles WHERE cluster_id=? OR manifest_json LIKE ? ORDER BY created_at DESC",
+                        (cluster_id, f'%"cluster_id": "{cluster_id}"%'))]
 
     def bundle_file(self, p: Principal, bid: str) -> tuple[Path, str]:
         b = self._bundle_row(p, bid)
