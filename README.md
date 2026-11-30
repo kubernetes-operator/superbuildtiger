@@ -49,7 +49,7 @@ PYTHONPATH=src python3 -m superbuildtiger.cli serve --port 8765 --db out/superbu
 # Remote dev server: ssh -L 8765:127.0.0.1:8765 USER@DEV-SERVER
 ```
 
-- **Login**: password file (`var/auth/users.json`, chmod 600, PBKDF2-SHA256, gitignored). Policy: ≥12 characters, 3 of 4 character classes, 90-day expiry, last 5 passwords not reusable, 5 failures → 15-minute lock, 30-minute idle / 8-hour maximum session. Manage accounts with `superbuildtiger user add|passwd|disable|enable|list`.
+- **Login**: password file (`var/auth/users.json`, chmod 600, PBKDF2-SHA256, gitignored). Policy: ≥8 characters, 3 of 4 character classes, 90-day expiry, last 5 passwords not reusable, 5 failures → 15-minute lock, 30-minute idle / 8-hour maximum session. Manage accounts with `superbuildtiger user add|passwd|disable|enable|list`.
 - **Authorization**: `admin` sees every customer; `user` sees only granted customers (`owner`/`editor`/`viewer`).
 - **Server is the source of truth**: after login the UI loads the server workspace (server IDs) and autosaves edits as immutable draft revisions. Conflicting edits get `409` plus a choice: reload or save as a new revision. Browser-only designs can be migrated on first login.
 - **Kubespray releases**: `catalog/kubespray-releases.json`. The default pin is latest-1 (`v2.31.0`), and the retained lines are latest..latest-5 (`v2.32.0` … `v2.27.1`). See `docs/adr/0005-kubespray-release-policy.md`.

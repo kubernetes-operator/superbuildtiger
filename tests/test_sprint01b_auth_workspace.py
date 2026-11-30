@@ -56,7 +56,8 @@ class TestPasswordPolicyAndFile(unittest.TestCase):
         self.assertFalse(verify_password(pw, "garbage"))
 
     def test_policy_rules(self):
-        self.assertTrue(check_password_policy("alice", "short1A!", {}))
+        self.assertTrue(check_password_policy("alice", "shrt1A!", {}))   # 7 chars: too short
+        self.assertFalse(check_password_policy("alice", "Abcd123!", {}))  # 8 chars, 4 classes: ok
         self.assertTrue(check_password_policy("alice", "alllowercaseletters", {}))
         self.assertTrue(check_password_policy("alice", "Xalice-Strong-99", {}))
         self.assertFalse(check_password_policy("alice", strong_pw(), {}))

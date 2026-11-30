@@ -32,7 +32,7 @@ SESSION_COOKIE = "sbt_session"
 USERS_SCHEMA = "playce.superbuildtiger.users/v1"
 
 DEFAULT_POLICY = {
-    "min_length": 12,
+    "min_length": 8,
     "min_character_classes": 3,      # of: lower, upper, digit, symbol
     "max_age_days": 90,              # 0 disables expiry
     "history": 5,                    # reject reuse of the last N passwords
