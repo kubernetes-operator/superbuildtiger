@@ -119,7 +119,7 @@ def main(argv=None):
         from .assets import AssetStore
         d = AssetStore(args.assets_dir).describe()
         if not d["sets"]:
-            print(f"No asset sets under {args.assets_dir}. Run scripts/fetch-kubespray-assets.sh on an internet-connected host.")
+            print(f"No asset sets under {args.assets_dir}. Build them on an internet-connected host: superbuildtiger builder build --release v2.31.0 --os ubuntu-24.04")
         for st in d["sets"]:
             gib = st["total_size"] / 1024 ** 3
             print(f"{st['engine']} {st['release']} {st['arch']} k8s {st['kubernetes_version']}: "
