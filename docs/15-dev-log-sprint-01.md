@@ -34,12 +34,41 @@
 - `make e2e NODE_PATH=<기존 playwright node_modules>` → `E2E OK` + `STATIC OK`, page error 0, 외부 요청 0
 - `cli serve --host 0.0.0.0` → 시작 거부 (exit 1)
 
+## Sprint 01b 추가 (2026-11-29, 같은 날 후속 지시)
+
+| 항목 | 결과물 |
+|---|---|
+| 로그인 (비밀번호 파일 정책) | `auth.py`: `UsersFile`(0600 강제, PBKDF2-SHA256 600k, 이력 5개, 90일 만료), `PasswordFileAuth`(HttpOnly·SameSite=Strict 세션 쿠키, 5회 실패 시 15분 잠금, 유휴 30분·최대 8시간). CLI `superbuildtiger user add/passwd/disable/enable/list`(비밀번호는 프롬프트 또는 stdin, argv 금지). `serve`는 users 파일이 없으면 시작 거부 |
+| 권한 | 계정 역할 admin/user, 고객별 owner/editor/viewer, viewer 쓰기 시 `403 READ_ONLY`, 마지막 owner 삭제 금지, `/v1/customers/{id}/grants` |
+| Kubespray 릴리스 | `catalog/kubespray-releases.json` + `releases.py`. 고정 = 최신−1 (v2.31.0), 보유 = 최신~최신−5 (v2.32.0~v2.27.1). Build Plan에 tag·commit·역할·보유 정책 기록, 보유 범위 밖이면 BLOCKED, K8s 마이너 불일치면 BLOCKED. ADR 0005 |
+| 서버 원본 wizard 전환 | 로그인 → `/v1/workspace/mockup-v0.8`로 서버 작업공간(서버 ID) 로드 → 편집은 1.2초 디바운스 자동 저장(내용이 같으면 revision을 만들지 않음) → 409 충돌 시 배너에서 "서버 최신 불러오기 / 내 변경을 새 revision으로" 선택 → 새로고침해도 Step 진행 상태(`ui_state`)까지 복원. 첫 로그인 때 브라우저에만 있던 설계를 서버로 옮길지 선택 |
+| 기타 | 마이그레이션 v2(`ui_state_json`, `source_document_json`), `PATCH /v1/bastions/{id}`, import에 `cluster_id`(이름 변경/서비스 이동) |
+
+전환 범위의 판단 기준: 서버를 단일 원본으로 만드는 데 필요한 경로(로드·저장·충돌·이전·복원)까지 전환했습니다. 화면 구조(12단계 질문, 구성도, Runner 시뮬레이션)는 v0.8을 그대로 둡니다. 화면을 API-native 컴포넌트로 다시 쓰는 일은 별도 UI 스프린트로 남깁니다.
+
+검증: `python3 -m unittest discover -s tests -v` → **Ran 72 tests, OK**. `bash scripts/run_e2e.sh` → 8단계 통과, page error 0.
+
+## 추후 개발 목록 (Backlog)
+
+| 우선 | 항목 | 비고 |
+|---|---|---|
+| P1 | **저장소 암호화** (SQLite at-rest, 백업 파일 포함) | 2026-11-29 결정으로 이번에는 제외. 후보: SQLCipher 또는 애플리케이션 레벨 필드 암호화(IP·호스트명·스위치 포트), 키는 파일/키체인 분리, 키 교체 절차 |
+| P1 | TLS 적용 후 원격 바인딩 허용 검토 | 현재 평문 HTTP라 loopback만 허용 |
+| P1 | 세션·잠금 상태의 영속화 | 현재 메모리 보관이라 재시작하면 전원 로그아웃되고 잠금도 초기화됨 |
+| P1 | Playce 검증 매트릭스 첫 항목 | 고정 릴리스 v2.31.0 × 대상 OS 조합부터 시작 |
+| P2 | 릴리스 카탈로그 갱신 도구 | 현재는 `gh api`로 조회한 값을 수동 반영. v2.27.1의 K8s 마이너 값 보강 |
+| P2 | 보유 6개 라인의 실제 자산 수집 + 체크섬 검증 (M2) | ADR 0005 |
+| P2 | 클러스터/고객 삭제(보관) 흐름 | 지금은 화면에서 지워도 서버에 남음(비파괴) |
+| P2 | Build Plan 비동기 큐, cancel/approve/events | |
+| P3 | wizard의 API-native 화면 재작성 | localStorage를 캐시로만 남기던 것도 완전히 제거 |
+| P3 | 비밀번호 셀프 변경 화면, 만료 사전 경고 | 현재는 운영자가 CLI로 변경 |
+
 ## 알려진 제한 / 운영 위험
 
-- **인증 Provider 없음**: 단일 개발 주체(`dev-local`). loopback 바인딩 + Host/Origin/Content-Type 검사로만 보호. 공유 서버에서는 같은 호스트의 다른 로컬 사용자가 API에 접근할 수 있음.
-- SQLite 평문 저장. 자격 증명 키는 거부하지만, IP·호스트명 등 인프라 정보는 기밀로 취급해야 하며 저장 시 암호화는 아직 없음 (`out/`는 gitignore 대상).
+- ~~인증 Provider 없음~~ → Sprint 01b에서 비밀번호 파일 로그인으로 해소. 다만 TLS가 없어 loopback 전용.
+- SQLite 평문 저장 (P1 backlog). 자격 증명 키는 거부하지만, IP·호스트명 등 인프라 정보는 기밀로 취급해야 함 (`out/`, `var/`는 gitignore 대상).
 - Build Plan 처리는 요청 안에서 동기로 수행됨. 비동기 큐, cancel/approve/events는 미구현.
-- 브라우저 → 서버 동기화는 명시적 저장/생성 시점에만 일어남. localStorage가 여전히 브라우저 쪽 원본이며, 서버에서 UI로 불러오기(역방향)는 미구현.
+- ~~브라우저 → 서버 단방향~~ → Sprint 01b에서 서버를 원본으로 전환(로드·자동 저장·충돌 처리). localStorage는 기존 v0.7 코드가 캐시로 계속 기록함.
 - v0.8 변환기는 미지 필드를 `ui_extra`에 보존하고 알림만 남김 (거부하지 않음).
 - `scripts/test_mockup.py`(Python Playwright)는 이 서버에 Python playwright가 없어 실행하지 못함. 같은 흐름을 Node E2E 정적 모드에서 검증함.
 - Capability 카탈로그가 비어 있으므로 모든 계획은 `CAPABILITY_UNCONFIRMED`, `ARTIFACTS_NOT_RESOLVED` 차단 조건을 가짐 (의도된 동작).

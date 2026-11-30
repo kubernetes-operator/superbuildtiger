@@ -133,9 +133,11 @@ class TestHttpApi(ApiCase):
         st, d1, h = self.call("PUT", path, {"format": "mockup-v0.8", "mockup_spec": MOCKUP_SPEC}, headers={"If-Match": '"0"'})
         self.assertEqual(st, 201)
         self.assertEqual(h["ETag"], '"1"')
-        st, d2, _ = self.call("POST", path, {"base_revision": 1, "format": "mockup-v0.8", "mockup_spec": MOCKUP_SPEC})
-        self.assertEqual(d2["revision"], 2)
-        st, err, _ = self.call("PUT", path, {"format": "mockup-v0.8", "mockup_spec": MOCKUP_SPEC}, headers={"If-Match": '"1"'})
+        st, same, _ = self.call("POST", path, {"base_revision": 1, "format": "mockup-v0.8", "mockup_spec": MOCKUP_SPEC})
+        self.assertEqual((same["revision"], same["unchanged"]), (1, True))  # identical content is deduplicated
+        st, d2, _ = self.call("POST", path, {"base_revision": 1, "format": "mockup-v0.8", "mockup_spec": {**MOCKUP_SPEC, "workers": 3}})
+        self.assertEqual((d2["revision"], d2["unchanged"]), (2, False))
+        st, err, _ = self.call("PUT", path, {"format": "mockup-v0.8", "mockup_spec": {**MOCKUP_SPEC, "workers": 4}}, headers={"If-Match": '"1"'})
         self.assertEqual(st, 409)
         self.assertEqual(err["error"], "REVISION_CONFLICT")
         self.assertEqual(err["details"]["current_revision"], 2)
@@ -275,7 +277,11 @@ class TestUiBridgeStatic(unittest.TestCase):
                 self.assertIn(marker, self.html)
         bridge = self.html.split("v0.9 Sprint 01: local Build Plan API bridge", 1)[1]
         self.assertNotRegex(bridge, r"https?://(?!127\.0\.0\.1)[a-z]")  # no remote endpoints
-        self.assertNotIn("localStorage", bridge)  # no secrets/infra data in browser storage from bridge
+        self.assertNotRegex(bridge, r"localStorage\s*\.")  # bridge never writes browser storage itself
+        self.assertNotRegex(bridge, r"(sessionStorage|document\.cookie)")  # session stays in HttpOnly cookie
+        for marker in ("/v1/auth/login", "/v1/workspace/mockup-v0.8", "loadWorkspace", "REVISION_CONFLICT",
+                       "/v1/catalog/engine-releases/kubespray", "ui_state"):
+            self.assertIn(marker, bridge)
 
     @unittest.skipUnless(shutil.which("node"), "node not installed")
     def test_inline_scripts_parse(self):

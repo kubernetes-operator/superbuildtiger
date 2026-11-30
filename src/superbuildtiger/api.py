@@ -1,11 +1,12 @@
 """Local development HTTP API (standard library only) — Sprint 01.
 
-SECURITY: there is no authentication provider yet. The server therefore:
-- refuses to bind to anything other than loopback,
+SECURITY: login uses the password-file provider (`auth.PasswordFileAuth`, HttpOnly +
+SameSite=Strict session cookie). Because the server speaks plain HTTP (no TLS yet) it:
+- refuses to bind to anything other than loopback (use an SSH tunnel),
 - rejects requests whose Host header is not a loopback name (DNS-rebinding defense),
 - requires `Content-Type: application/json` on writes and rejects foreign `Origin`
   headers (no CORS is ever granted), which blocks drive-by browser CSRF,
-- uses a single explicit development principal (no simulation headers).
+- never accepts simulation headers or client-supplied customer IDs as identity.
 It never performs SSH, Kubernetes, ansible, OS or download operations.
 """
 from __future__ import annotations
@@ -17,7 +18,8 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 from . import __version__
-from .auth import ProviderFn, dev_local_provider
+from .auth import AuthError, PasswordFileAuth, ProviderFn
+from .releases import EngineReleaseCatalog
 from .store import ApiError, Invalid, NotFound, Store
 
 LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
@@ -31,12 +33,12 @@ class Unauthorized(ApiError):
     code = "UNAUTHENTICATED"
 
 
-ROUTES: list[tuple[str, re.Pattern, str]] = []
+ROUTES: list[tuple[str, re.Pattern, str, bool]] = []
 
 
-def route(method: str, pattern: str):
+def route(method: str, pattern: str, public: bool = False):
     def deco(fn):
-        ROUTES.append((method, re.compile("^" + pattern + "$"), fn.__name__))
+        ROUTES.append((method, re.compile("^" + pattern + "$"), fn.__name__, public))
         return fn
     return deco
 
@@ -57,11 +59,18 @@ def openapi_document() -> dict:
             "title": "SuperBuildTiger local planning API",
             "version": __version__,
             "description": "Loopback-only development API. PLAN ONLY: no installable bundle, no live execution. "
-                           "Single development principal; no authentication provider yet.",
+                           "Password-file login with HttpOnly session cookie (sbt_session).",
         },
         "servers": [{"url": "http://127.0.0.1:8765"}],
         "paths": {
-            "/healthz": {"get": op("Development server status", "system")},
+            "/healthz": {"get": op("Development server status (public)", "system")},
+            "/v1/auth/login": {"post": op("Password-file login; sets HttpOnly session cookie (public)", "auth", "Login")},
+            "/v1/auth/logout": {"post": op("Invalidate session", "auth")},
+            "/v1/auth/session": {"get": op("Current principal and password policy summary", "auth")},
+            "/v1/customers/{customerId}/grants": {"get": op("Per-customer access grants", "access"),
+                                                  "post": op("Set/remove grant (owner or admin)", "access", "Grant")},
+            "/v1/workspace/mockup-v0.8": {"get": op("Server-authoritative workspace in v0.8 browser shape", "workspace")},
+            "/v1/catalog/engine-releases/{engine}": {"get": op("Release-pinned engine releases with pin/retention policy", "catalog")},
             "/v1/customers": {"get": op("List customers visible to principal", "customers"),
                               "post": op("Create customer (grants creator)", "customers", "CustomerCreate", "201")},
             "/v1/customers/{customerId}": {"get": op("Get customer", "customers")},
@@ -74,7 +83,8 @@ def openapi_document() -> dict:
                                                   "post": op("Create service", "customers", "ServiceCreate", "201")},
             "/v1/sites/{siteId}/bastions": {"get": op("List shared Bastions of site", "bastions"),
                                             "post": op("Create shared Bastion (no NIC/VLAN)", "bastions", "BastionCreate", "201")},
-            "/v1/bastions/{bastionId}": {"get": op("Get Bastion with referencing clusters", "bastions")},
+            "/v1/bastions/{bastionId}": {"get": op("Get Bastion with referencing clusters", "bastions"),
+                                         "patch": op("Update name/host_fqdn/nfs_export/nfs_validation (no NIC/VLAN)", "bastions", "BastionPatch")},
             "/v1/services/{serviceId}/clusters": {"get": op("List clusters", "clusters"),
                                                   "post": op("Create cluster", "clusters", "ClusterCreate", "201")},
             "/v1/clusters/{clusterId}": {"get": op("Get cluster", "clusters"),
@@ -104,11 +114,17 @@ def openapi_document() -> dict:
                 "name": {"type": "string"}, "site_id": {"type": "string"}, "engine": {"enum": ["kubespray", "kubeadm", "capi"]},
                 "context": {"type": "string"}, "bastion_id": {"type": "string", "nullable": True}}},
             "ClusterPatch": obj,
+            "BastionPatch": obj,
+            "Login": {"type": "object", "required": ["username", "password"],
+                      "properties": {"username": {"type": "string"}, "password": {"type": "string", "format": "password"}}},
+            "Grant": {"type": "object", "required": ["principal_id"], "properties": {
+                "principal_id": {"type": "string"}, "role": {"enum": ["owner", "editor", "viewer", None]}}},
             "DraftSave": {"type": "object", "required": ["base_revision"], "properties": {
                 "base_revision": {"type": "integer", "minimum": 0}, "confirmed": {"type": "boolean"},
                 "wizard_step": {"type": "integer", "minimum": 1, "maximum": 12}, "design": obj,
-                "format": {"enum": ["mockup-v0.8"]}, "mockup_spec": obj}},
-            "MockupImport": {"type": "object", "properties": {"customer": obj, "bastion": obj, "spec": obj}},
+                "format": {"enum": ["mockup-v0.8"]}, "mockup_spec": obj,
+                "ui_state": {"type": "object", "properties": {"done": {"type": "array", "items": {"type": "integer"}}, "step": {"type": "integer"}}}}},
+            "MockupImport": {"type": "object", "properties": {"customer": obj, "bastion": obj, "spec": obj, "cluster_id": {"type": "string"}}},
             "BuildPlanCreate": {"type": "object", "required": ["cluster_id"], "properties": {
                 "cluster_id": {"type": "string"}, "spec_revision": {"type": "integer"},
                 "operation": {"enum": ["install"]}, "bundle_mode": {"enum": ["selected", "full"]},
@@ -121,7 +137,8 @@ class ApiHandler(BaseHTTPRequestHandler):
     server_version = "SuperBuildTigerDev/" + __version__
     store: Store
     provider: ProviderFn
-    port: int
+    auth: PasswordFileAuth | None = None
+    releases: dict
 
     def log_message(self, fmt, *args):  # keep request bodies/IPs out of logs; method+path only
         if getattr(self.server, "quiet", False):
@@ -181,15 +198,15 @@ class ApiHandler(BaseHTTPRequestHandler):
             self.query = parse_qs(url.query)
             if method in ("GET", "HEAD") and not path.startswith("/v1/") and path not in ("/healthz", "/openapi.json"):
                 return self._static(path)
-            for m, rx, name in ROUTES:
+            for m, rx, name, public in ROUTES:
                 mm = rx.match(path)
                 if mm and m == method:
                     principal = self.provider(self.headers)
-                    if principal is None:
-                        raise Unauthorized("no principal")
+                    if principal is None and not public:
+                        raise Unauthorized("login required")
                     body = self._json_body() if method in ("POST", "PUT", "PATCH") else None
                     return getattr(self, name)(principal, body, *mm.groups())
-            if any(rx.match(path) for _, rx, _ in ROUTES):
+            if any(rx.match(path) for _, rx, _, _ in ROUTES):
                 return self._send(405, {"error": "METHOD_NOT_ALLOWED", "message": method})
             raise NotFound("route not found")
         except ApiError as exc:
@@ -219,15 +236,73 @@ class ApiHandler(BaseHTTPRequestHandler):
         return self._send(200, None, raw=target.read_bytes(), content_type=ctype)
 
     # ------------------------------------------------------------- routes
-    @route("GET", r"/healthz")
+    @route("GET", r"/healthz", public=True)
     def healthz(self, p, body):
         return self._send(200, {
             "status": "ok", "service": "superbuildtiger-local-api", "version": __version__,
-            "mode": "PLAN_ONLY", "bind": "loopback-only", "principal": p.id, "authenticated_by": p.authenticated_by,
+            "mode": "PLAN_ONLY", "bind": "loopback-only",
+            "auth": "password-file" if self.auth else "injected-provider",
+            "authenticated": p is not None,
             "live_operations": "disabled (no ssh/kubectl/helm/ansible/download)",
         })
 
-    @route("GET", r"/openapi.json")
+    @route("POST", r"/v1/auth/login", public=True)
+    def login(self, p, body):
+        if self.auth is None:
+            raise ApiError("password login not configured", code="AUTH_NOT_CONFIGURED")
+        username = body.get("username") if isinstance(body, dict) else None
+        uname = username if isinstance(username, str) and len(username) <= 64 else "invalid"
+        try:
+            token, principal = self.auth.login(username, body.get("password") if isinstance(body, dict) else None)
+        except AuthError as exc:
+            self.store.audit_anonymous(uname, "login", exc.code)
+            return self._send(exc.status, {"error": exc.code, "message": exc.message})
+        self.store.audit_anonymous(principal.id, "login", "ok")
+        return self._send(200, {"principal": principal.id, "role": principal.role,
+                                "can_create_customers": principal.can_create_customers},
+                          headers={"Set-Cookie": self.auth.cookie_header(token)})
+
+    @route("POST", r"/v1/auth/logout", public=True)
+    def logout(self, p, body):
+        if self.auth:
+            self.auth.logout(self.auth.token_from(self.headers))
+            if p is not None:
+                self.store.audit_anonymous(p.id, "logout", "ok")
+        return self._send(200, {"logged_out": True},
+                          headers={"Set-Cookie": PasswordFileAuth.clear_cookie_header()})
+
+    @route("GET", r"/v1/auth/session")
+    def session(self, p, body):
+        pol = self.auth.policy if self.auth else {}
+        return self._send(200, {"principal": p.id, "role": p.role, "can_create_customers": p.can_create_customers,
+                                "authenticated_by": p.authenticated_by,
+                                "session_idle_minutes": pol.get("session_idle_minutes"),
+                                "session_max_hours": pol.get("session_max_hours")})
+
+    @route("GET", r"/v1/customers/([A-Za-z0-9-]+)/grants")
+    def list_grants(self, p, body, cid):
+        return self._send(200, {"items": self.store.list_grants(p, cid)})
+
+    @route("POST", r"/v1/customers/([A-Za-z0-9-]+)/grants")
+    def set_grant(self, p, body, cid):
+        return self._send(200, self.store.set_grant(p, cid, body))
+
+    @route("PATCH", r"/v1/bastions/([A-Za-z0-9-]+)")
+    def patch_bastion(self, p, body, bid):
+        return self._send(200, self.store.update_bastion(p, bid, body))
+
+    @route("GET", r"/v1/workspace/mockup-v0\.8")
+    def workspace(self, p, body):
+        return self._send(200, self.store.workspace_mockup(p))
+
+    @route("GET", r"/v1/catalog/engine-releases/([a-z0-9-]+)")
+    def engine_releases(self, p, body, engine):
+        cat = self.releases.get(engine)
+        if cat is None:
+            raise NotFound("no release catalog for engine")
+        return self._send(200, cat.as_dict())
+
+    @route("GET", r"/openapi.json", public=True)
     def openapi(self, p, body):
         return self._send(200, openapi_document())
 
@@ -353,24 +428,44 @@ class ApiHandler(BaseHTTPRequestHandler):
 
 
 def make_server(store: Store, host: str = "127.0.0.1", port: int = 8765,
-                provider: ProviderFn = dev_local_provider, quiet: bool = False) -> ThreadingHTTPServer:
+                provider: ProviderFn | None = None, auth: PasswordFileAuth | None = None,
+                quiet: bool = False) -> ThreadingHTTPServer:
     if host not in LOOPBACK_HOSTS:
-        raise SystemExit("Refusing non-loopback bind: no authentication provider exists yet (Sprint 01). Use an SSH tunnel.")
-    handler = type("BoundApiHandler", (ApiHandler,), {"store": store, "provider": staticmethod(provider)})
+        raise SystemExit("Refusing non-loopback bind: plain HTTP (no TLS) — use an SSH tunnel.")
+    provider = provider or auth
+    if provider is None:
+        raise SystemExit("No authentication provider configured (users file required).")
+    handler = type("BoundApiHandler", (ApiHandler,), {"store": store, "provider": staticmethod(provider),
+                                                     "auth": auth, "releases": store.releases})
     server = ThreadingHTTPServer((host, port), handler)
     server.quiet = quiet
     server.daemon_threads = True
     return server
 
 
-def serve(db_path: str, host: str = "127.0.0.1", port: int = 8765) -> None:
+def serve(db_path: str, users_file: str, host: str = "127.0.0.1", port: int = 8765) -> None:
+    from .auth import UsersFile
     from .db import connect
+    if host not in LOOPBACK_HOSTS:
+        raise SystemExit("Refusing non-loopback bind: plain HTTP (no TLS) — use an SSH tunnel.")
+    users = UsersFile(users_file)
+    try:
+        auth = PasswordFileAuth(users)
+    except FileNotFoundError:
+        raise SystemExit(f"Users file not found: {users_file}\n"
+                         f"Create the first account yourself (interactive password prompt):\n"
+                         f"  PYTHONPATH=src python3 -m superbuildtiger.cli user add <username> --role admin --users-file {users_file}")
+    except (PermissionError, ValueError) as exc:
+        raise SystemExit(str(exc))
+    if not users.load()["users"]:
+        raise SystemExit(f"{users_file} has no users; run `superbuildtiger user add` first")
     store = Store(connect(db_path))
-    server = make_server(store, host, port)
+    server = make_server(store, host, port, auth=auth)
     real_port = server.server_address[1]
     print(f"SuperBuildTiger local API (PLAN ONLY): http://{host}:{real_port}/healthz", flush=True)
     print(f"Installer UI (v0.8 mockup + API bridge): http://{host}:{real_port}/{MOCKUP_FILE}", flush=True)
-    print(f"Database: {db_path} (planning metadata only; no secrets)", flush=True)
+    print(f"Database: {db_path} (planning metadata only; no secrets; NOT encrypted)", flush=True)
+    print(f"Login: password file {users_file}", flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

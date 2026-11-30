@@ -1,9 +1,5 @@
-// Optional browser E2E (Sprint 01 test 8): Step 12 confirm -> Installer 생성 screen ->
-// local Build Plan API -> plan JSON download. Runs against a loopback server only.
-//
-//   PYTHONPATH=src python3 -m superbuildtiger.cli serve --port 8799 --db out/e2e.sqlite3 &
-//   NODE_PATH=/path/to/node_modules node scripts/e2e_build_plan_ui.mjs http://127.0.0.1:8799
-//
+// Optional browser E2E (Sprint 01/01b). Use scripts/run_e2e.sh, which creates a throwaway users file with
+// a random password, starts a loopback server on a temp DB and passes E2E_USER / E2E_PASS via env.
 // Requires an existing Node `playwright` package + Chromium; nothing is downloaded by this script.
 import { createRequire } from 'node:module';
 import fs from 'node:fs';
@@ -13,91 +9,139 @@ const { chromium } = require('playwright');
 const base = process.argv[2] || 'http://127.0.0.1:8799';
 if (!/^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/.test(base)) throw new Error('loopback URL only');
 const outDir = process.argv[3] || 'out/e2e';
+const USER = process.env.E2E_USER, PASS = process.env.E2E_PASS;
+if (!USER || !PASS) throw new Error('E2E_USER/E2E_PASS required (use scripts/run_e2e.sh)');
 fs.mkdirSync(outDir, { recursive: true });
 const assert = (c, m) => { if (!c) throw new Error('ASSERT: ' + m); };
+const step = m => console.log('  ✓ ' + m);
 
 const browser = await chromium.launch({ headless: true, args: ['--no-sandbox', '--disable-dev-shm-usage'] });
-const page = await browser.newPage({ viewport: { width: 1510, height: 930 }, acceptDownloads: true });
+const ctx = await browser.newContext({ viewport: { width: 1510, height: 930 }, acceptDownloads: true });
+const page = await ctx.newPage();
 const errors = [];
 page.on('pageerror', e => errors.push(String(e)));
-const apiCalls = [];
-page.on('request', r => { const u = new URL(r.url()); if (u.pathname.startsWith('/v1/') || u.pathname === '/healthz') apiCalls.push(`${r.method()} ${u.pathname}`); });
-page.on('request', r => { const u = new URL(r.url()); if (u.origin !== base) errors.push('external request: ' + r.url()); });
+page.on('request', r => { const u = new URL(r.url()); if (u.origin !== base && !u.protocol.startsWith('blob') && !u.protocol.startsWith('data')) errors.push('external request: ' + r.url()); });
+const api = (method, path, body) => page.evaluate(async ([m, p, b]) => {
+  const r = await fetch(p, { method: m, credentials: 'same-origin', headers: b ? { 'Content-Type': 'application/json' } : {}, body: b ? JSON.stringify(b) : undefined });
+  return { status: r.status, body: await r.json().catch(() => null) };
+}, [method, path, body]);
+const syncIdle = async () => { await page.waitForTimeout(1500); await page.evaluate(() => window.PlayceV09.syncNow()); };
 
+// 1. Login gate
 await page.goto(base + '/', { waitUntil: 'load' });
-await page.waitForFunction(() => document.getElementById('v9-api-mode')?.textContent.includes('LOCAL API'), null, { timeout: 5000 });
-// Previously agreed v0.7/v0.8 features still present
-assert(await page.locator('#v8-builder-nav').count() === 1, 'builder nav');
-assert(await page.locator('#v7-customer-select').count() === 1, 'customer select');
+await page.waitForSelector('#v9-login-form', { timeout: 5000 });
+assert((await api('GET', '/v1/customers')).status === 401, 'API requires login');
+await page.fill('#v9-login-user', USER);
+await page.fill('#v9-login-pass', 'Wrong-Password-123!');
+await page.click('#v9-login-submit');
+await page.waitForFunction(() => document.getElementById('v9-login-error')?.textContent.includes('올바르지'), null, { timeout: 5000 });
+assert(await page.inputValue('#v9-login-pass') === '', 'password field cleared after failure');
+await page.fill('#v9-login-pass', PASS);
+await page.click('#v9-login-submit');
+step('login gate: 401 before login, wrong password rejected, login ok');
 
-// Customer view: save the selected customer's clusters to the server
-await page.locator('[data-view=customers]').click();
-assert(await page.locator('#v7-bastion-list .v7-bastion').count() >= 1, 'shared bastion list');
-await page.locator('#v9-sync-customer').click();
-await page.waitForFunction(() => /서버 저장 \d+\/\d+/.test(document.getElementById('v9-customer-sync-result')?.textContent || ''), null, { timeout: 5000 });
-const syncText = await page.locator('#v9-customer-sync-result').innerText();
-assert(!/실패|Error/.test(syncText), 'customer sync: ' + syncText);
-await page.waitForSelector('#v9-server-customers table');
+// 2. Migrate browser-only (demo) workspace to the server
+await page.waitForSelector('#v9-migrate-yes', { timeout: 5000 });
+await page.screenshot({ path: `${outDir}/sprint01b-migrate.png` });
+await page.click('#v9-migrate-yes');
+await page.waitForFunction(() => !document.getElementById('v9-overlay') && /서버 작업공간 로드됨/.test(document.getElementById('v9-sync-state')?.textContent || ''), null, { timeout: 10000 });
+const uids = await page.evaluate(() => clusters.map(c => c.uid));
+assert(uids.length >= 2 && uids.every(u => u.startsWith('CLU-')), 'browser now holds server cluster IDs: ' + uids);
+const custIds = await page.evaluate(() => window.PlayceV07.customers().map(c => c.id));
+assert(custIds.every(id => id.startsWith('CUS-')), 'server customer IDs');
+assert((await page.locator('#v9-user').innerText()).includes(USER), 'user shown');
+step(`migration: ${uids.length} clusters imported; browser state replaced by server IDs`);
 
-// Wizard: confirm 12 steps
+// 3. Kubespray release catalog in wizard (pin latest-1, retained list)
+await page.evaluate(() => { const k = clusters.find(c => c.spec.engine === 'kubespray'); active = k.uid; renderAll(); });
 await page.locator('[data-view=wizard]').click();
+let found = false;
+for (let j = 0; j < 12 && !found; j++) { await page.locator(`[data-jump="${j}"]`).click(); found = await page.locator('#f-kubesprayVersion').count() > 0; }
+assert(found, 'kubesprayVersion field present');
+const hint = await page.locator('#f-kubesprayVersion').locator('xpath=..').locator('.hint').innerText();
+assert(hint.includes('고정(기본) v2.31.0') && hint.includes('v2.27.1'), 'release hint: ' + hint);
+assert(await page.locator('#v9-ks-releases option').count() === 6, 'six retained releases offered');
+await page.fill('#f-kubesprayVersion', 'v2.30.0');
+await syncIdle();
+const activeId = await page.evaluate(() => active);
+const d1 = await api('GET', `/v1/clusters/${activeId}/draft`);
+assert(d1.status === 200 && d1.body.design.engine_release === 'v2.30.0', 'autosaved engine_release to server');
+step(`autosave: edit stored as revision ${d1.body.revision} (engine_release v2.30.0)`);
+
+// 4. Step 12 → Installer 생성 → Build Plan
+await page.locator('[data-view=wizard]').click();
+await page.locator('[data-jump="0"]').click();
 for (let i = 0; i < 11; i++) await page.locator('#next-step').click();
-assert((await page.locator('#step-label').innerText()).includes('CURRENT QUESTION 12 / 12'), 'step 12');
 assert((await page.locator('#next-step').innerText()).includes('Installer 생성 화면'), 'step 12 CTA');
 await page.locator('#next-step').click();
 await page.waitForSelector('#view-builder.active');
-assert(await page.locator('#v8-build-now').isEnabled(), 'build CTA enabled after step 12');
-assert((await page.locator('#v8-build-now').innerText()).includes('Build Plan'), 'CTA labelled as Build Plan');
-await page.screenshot({ path: `${outDir}/sprint01-builder-ready.png` });
-
-// Installer 생성 -> API
+assert(await page.locator('#v8-build-now').isEnabled(), 'build CTA enabled');
 await page.locator('#v8-build-now').click();
-await page.waitForSelector('#v9-job-state', { timeout: 5000 });
+await page.waitForSelector('#v9-job-state', { timeout: 8000 });
 const state = await page.locator('#v9-job-state').innerText();
 assert(state === 'PLAN_ONLY_NOT_READY_FOR_INSTALL', 'state ' + state);
-const log = await page.locator('#v8-build-log').innerText();
-assert(log.includes('REAL_BUNDLE_GENERATED=false') && log.includes('bundle_installable=false'), 'log labels');
-assert(!/VERIFIED|INSTALLABLE\b/.test(state), 'no verified/installable label');
-const storage = await page.locator('#v9-storage-source').innerText();
-assert(storage.includes('Bastion NFS (검증 전용)'), 'storage source label: ' + storage);
-const blockers = await page.locator('#v9-blockers').innerText();
-assert(blockers.includes('HA_API_VIP_UNRESOLVED'), 'HA VIP blocker');
-await page.screenshot({ path: `${outDir}/sprint01-build-plan.png`, fullPage: false });
-
-// Download plan JSON
+const er = await page.locator('#v9-engine-release').innerText();
+assert(er.includes('v2.30.0') && er.includes('retained'), 'engine release shown: ' + er);
+assert((await page.locator('#v9-storage-source').innerText()).includes('Bastion NFS (검증 전용)'), 'storage label');
+assert((await page.locator('#v9-blockers').innerText()).includes('ENGINE_RELEASE_NOT_VERIFIED'), 'release blocker');
+assert((await page.locator('#v8-build-log').innerText()).includes('REAL_BUNDLE_GENERATED=false'), 'log label');
+await page.screenshot({ path: `${outDir}/sprint01b-build-plan.png` });
 const [dl] = await Promise.all([page.waitForEvent('download'), page.locator('#v9-download-plan').click()]);
-const file = `${outDir}/${dl.suggestedFilename()}`;
-await dl.saveAs(file);
+const file = `${outDir}/${dl.suggestedFilename()}`; await dl.saveAs(file);
 const plan = JSON.parse(fs.readFileSync(file, 'utf-8'));
-assert(plan.package_kind === 'PLAN_ONLY' && plan.bundle_installable === false, 'downloaded plan flags');
-assert(plan.plan.status === 'PLAN_ONLY_NOT_READY_FOR_INSTALL', 'downloaded plan status');
+assert(plan.bundle_installable === false && plan.plan.engine_release.tag === 'v2.30.0', 'downloaded plan');
+assert(plan.requirements.retention.policy.retained_tags.length === 6, 'retention policy in plan');
+step(`build plan: ${state}, Kubespray v2.30.0 (retained), downloaded ${dl.suggestedFilename()}`);
 
-// Runner screen remains reachable (simulation preserved)
-assert(await page.locator('#v8-runner-after-build').isEnabled(), 'runner link');
-await page.locator('#v8-runner-after-build').click();
-assert(await page.locator('#view-runner.active').count() === 1, 'runner view');
+// 5. Reload: session cookie persists, server state restored (no migration prompt)
+const confirmedRev = (await api('GET', `/v1/clusters/${activeId}/draft`)).body.revision;
+await page.reload({ waitUntil: 'load' });
+await page.waitForFunction(() => /서버 작업공간 로드됨/.test(document.getElementById('v9-sync-state')?.textContent || ''), null, { timeout: 8000 });
+assert(await page.locator('#v9-overlay').count() === 0, 'no login/migration after reload');
+const restored = await page.evaluate(id => { const c = clusters.find(x => x.uid === id); return c && { v: c.spec.kubesprayVersion, done: c.done.has(11) }; }, activeId);
+assert(restored && restored.v === 'v2.30.0' && restored.done, 'restored from server: ' + JSON.stringify(restored));
+step('reload: session kept, cluster restored from server (Step 12 confirmed, release v2.30.0)');
+
+// 6. Concurrent edit → 409 conflict banner
+await page.evaluate(id => { active = id; renderAll(); }, activeId);
+const other = await api('GET', `/v1/clusters/${activeId}/draft`);
+const bump = await api('POST', `/v1/clusters/${activeId}/draft`, { base_revision: other.body.revision, design: { ...other.body.design, nodes: { ...other.body.design.nodes, workers: 7 } } });
+assert(bump.status === 201, 'other tab saved');
 await page.locator('[data-view=wizard]').click();
-await page.locator('[data-jump="5"]').click();
-assert(await page.locator('.v7-network-card').count() >= 1, 'network cards');
+await page.locator('[data-jump="1"]').click();
+await page.evaluate(() => { cluster().spec.workers = 4; document.getElementById('question-form').dispatchEvent(new Event('change', { bubbles: true })); });
+await syncIdle();
+await page.waitForFunction(() => document.getElementById('v9-sync-banner')?.style.display === 'block', null, { timeout: 5000 });
+assert((await page.locator('#v9-sync-banner').innerText()).includes('409'), 'conflict banner');
+await page.screenshot({ path: `${outDir}/sprint01b-conflict.png` });
+await page.click('#v9-conflict-overwrite');
+await page.waitForFunction(() => /서버 저장됨/.test(document.getElementById('v9-sync-state')?.textContent || ''), null, { timeout: 5000 });
+const after = await api('GET', `/v1/clusters/${activeId}/draft`);
+assert(after.body.revision === bump.body.revision + 1, 'overwrite created a new revision (history kept)');
+step(`conflict: 409 detected, user chose overwrite → revision ${after.body.revision} (rev ${confirmedRev}..${bump.body.revision} kept)`);
 
-// Static/offline regression: same HTML without a server keeps the original v0.8 simulation.
+// 7. Logout
+await page.click('#v9-logout');
+await page.waitForSelector('#v9-login-form', { timeout: 5000 });
+assert((await api('GET', '/v1/customers')).status === 401, 'logged out');
+step('logout: session invalidated');
+
+// 8. Static/offline regression
 const html = fs.readFileSync(new URL('../mockups/playce-installer-mockup-v0.8.html', import.meta.url), 'utf-8');
 const sp = await browser.newPage({ viewport: { width: 1510, height: 930 } });
 sp.on('pageerror', e => errors.push('static: ' + e));
 await sp.setContent(html, { waitUntil: 'load' });
 await sp.waitForFunction(() => document.getElementById('v9-api-mode')?.textContent.includes('정적'), null, { timeout: 5000 });
+assert(await sp.locator('#v9-overlay').count() === 0, 'no login in static mode');
 await sp.locator('[data-view=wizard]').click();
 for (let i = 0; i < 11; i++) await sp.locator('#next-step').click();
 await sp.locator('#next-step').click();
 await sp.waitForSelector('#view-builder.active');
-assert((await sp.locator('#v8-build-now').innerText()).includes('목업'), 'static CTA keeps mockup label');
 await sp.locator('#v8-build-now').click();
 await sp.waitForFunction(() => document.getElementById('v8-build-log').textContent.includes('REAL_BUNDLE_GENERATED=false'), null, { timeout: 5000 });
-assert(await sp.locator('#v9-job-state').count() === 0, 'no API job in static mode');
-console.log('STATIC OK: offline v0.8 simulation preserved (no API calls)');
+step('static mode: offline v0.8 simulation preserved');
 
-console.log('E2E OK: Step12 → Installer 생성 → POST /v1/build-plans → ' + state + ' → download ' + dl.suggestedFilename());
-console.log('API calls:', [...new Set(apiCalls)].join(', '));
+console.log('E2E OK');
 console.log('Page errors:', errors);
 assert(!errors.length, errors.join('\n'));
 await browser.close();

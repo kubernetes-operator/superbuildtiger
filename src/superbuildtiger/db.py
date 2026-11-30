@@ -157,6 +157,11 @@ CREATE TABLE audit_events (
 CREATE INDEX idx_audit_customer ON audit_events(customer_id, at);
 CREATE INDEX idx_draft_cluster ON draft_revisions(cluster_id, revision);
 """),
+    (2, "sprint01b-workspace-ui-state", """
+ALTER TABLE draft_revisions ADD COLUMN ui_state_json TEXT;
+ALTER TABLE draft_revisions ADD COLUMN source_document_json TEXT;
+CREATE INDEX idx_grants_customer ON principal_grants(customer_id)
+"""),
 ]
 
 

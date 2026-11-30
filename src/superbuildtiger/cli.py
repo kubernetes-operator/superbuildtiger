@@ -7,6 +7,46 @@ from pathlib import Path
 from .validation import validate
 from .planner import build_plan
 
+DEFAULT_USERS_FILE = "var/auth/users.json"
+
+
+def _read_new_password(args, username, getpass_fn):
+    if args.password_stdin:
+        pw = sys.stdin.readline().rstrip("\n")
+    else:
+        pw = getpass_fn(f"New password for {username}: ")
+        if pw != getpass_fn("Repeat password: "):
+            raise ValueError("passwords do not match")
+    return pw
+
+
+def user_command(args, getpass_fn=None) -> int:
+    """Operator account management. Passwords are read interactively (or from stdin), never from argv."""
+    import getpass
+    from .auth import PolicyError, UsersFile
+    getpass_fn = getpass_fn or getpass.getpass
+    users = UsersFile(args.users_file)
+    try:
+        if args.user_cmd == "add":
+            info = users.add_user(args.username, _read_new_password(args, args.username, getpass_fn),
+                                  role=args.role, can_create_customers=args.can_create_customers)
+            print(f"added user {info['username']} (role={info['role']}, can_create_customers={info['can_create_customers']}) -> {args.users_file}")
+        elif args.user_cmd == "passwd":
+            users.set_password(args.username, _read_new_password(args, args.username, getpass_fn))
+            print(f"password changed for {args.username}")
+        elif args.user_cmd in ("disable", "enable"):
+            users.set_disabled(args.username, args.user_cmd == "disable")
+            print(f"{args.user_cmd}d {args.username}")
+        elif args.user_cmd == "list":
+            print(json.dumps(users.list_users(), ensure_ascii=False, indent=2))
+        return 0
+    except PolicyError as exc:
+        print("REFUSED: " + "; ".join(exc.problems), file=sys.stderr)
+        return 3
+    except (ValueError, PermissionError, FileNotFoundError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+
 
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="superbuildtiger", description="Playce Kube Installer scaffold (planning-only)")
@@ -20,6 +60,19 @@ def main(argv=None):
     sv.add_argument("--host", default="127.0.0.1", help="Loopback only; other addresses are refused")
     sv.add_argument("--port", type=int, default=8765)
     sv.add_argument("--db", default="out/superbuildtiger-dev.sqlite3", help="SQLite path (planning metadata only)")
+    sv.add_argument("--users-file", default=DEFAULT_USERS_FILE, help="Password file (JSON, chmod 600)")
+    u = sub.add_parser("user", help="Manage password-file accounts (interactive password prompt)")
+    usub = u.add_subparsers(dest="user_cmd", required=True)
+    for name in ("add", "passwd", "disable", "enable", "list"):
+        x = usub.add_parser(name)
+        x.add_argument("--users-file", default=DEFAULT_USERS_FILE)
+        if name != "list":
+            x.add_argument("username")
+        if name in ("add", "passwd"):
+            x.add_argument("--password-stdin", action="store_true", help="read the password from one stdin line")
+        if name == "add":
+            x.add_argument("--role", choices=["admin", "user"], default="user")
+            x.add_argument("--can-create-customers", action="store_true")
     sub.add_parser("install", help="DISABLED: intentionally no real install in scaffold")
     sub.add_parser("upgrade", help="DISABLED: intentionally no real upgrade in scaffold")
     args = parser.parse_args(argv)
@@ -29,8 +82,10 @@ def main(argv=None):
     if args.command == "serve":
         from .api import serve
         Path(args.db).parent.mkdir(parents=True, exist_ok=True)
-        serve(args.db, args.host, args.port)
+        serve(args.db, args.users_file, args.host, args.port)
         return 0
+    if args.command == "user":
+        return user_command(args)
     try:
         spec = json.loads(args.spec.read_text(encoding="utf-8"))
         if args.command == "validate":

@@ -4,11 +4,21 @@
 
 ## 0. Implemented in Sprint 01 (local development API)
 
-Security model: binds to `127.0.0.1`/`localhost`/`::1` only (other addresses are refused at start-up); requests with a non-loopback `Host` header → `421`; writes require `Content-Type: application/json` (`415` otherwise) and a foreign `Origin` → `403`; no CORS headers are ever sent. There is **no authentication provider**: the server uses one explicit development principal (`dev-local`). Simulation headers are not accepted as identity. Authorization is evaluated server-side against `principal_grants` (the creator of a customer is granted `owner`); resources of customers the principal is not granted return `404`. Tests inject fake principals explicitly through `make_server(provider=...)`.
+Security model: binds to `127.0.0.1`/`localhost`/`::1` only, because the server speaks plain HTTP without TLS (other addresses are refused at start-up). Requests with a non-loopback `Host` header → `421`. Writes require `Content-Type: application/json` (`415` otherwise), and a foreign `Origin` → `403`. No CORS headers are ever sent.
+
+**Authentication (password file).** `serve --users-file var/auth/users.json` loads a JSON users file. The file must be mode `0600`, or start-up is refused. It holds PBKDF2-SHA256 hashes (600k iterations) and the password policy: minimum 12 characters, 3 of 4 character classes, no username inside the password, last 5 passwords may not be reused, 90-day expiry, lockout for 15 minutes after 5 consecutive failures, 30-minute idle session timeout and 8-hour maximum session. Operators manage accounts with `superbuildtiger user add|passwd|disable|enable|list`. Passwords are read from an interactive prompt or `--password-stdin`, never from argv. `POST /v1/auth/login` sets an `HttpOnly; SameSite=Strict` cookie `sbt_session`. Sessions and lockout counters live in memory, so a restart logs everyone out. Every route except `/healthz`, `/openapi.json`, `/v1/auth/login` and `/v1/auth/logout` returns `401` without a valid session. Login/logout outcomes are audited without passwords.
+
+**Authorization.** Account role `admin` sees every customer of the tenant. Role `user` sees only customers it holds a grant for. Per-customer grants are `owner` (manage grants), `editor` (write) and `viewer` (read-only; writes → `403 READ_ONLY`). The creator of a customer becomes `owner`, and the last owner cannot be removed. Inaccessible resources return `404`. Simulation headers and client-supplied customer IDs are never identity. Tests inject principals through `make_server(provider=...)`.
 
 | Method | Route | Behavior |
 |---|---|---|
-| GET | `/healthz` | Server status, `mode=PLAN_ONLY`, `bind=loopback-only` |
+| GET | `/healthz` | Public. Server status, `mode=PLAN_ONLY`, `bind=loopback-only`, `auth`, `authenticated` |
+| POST | `/v1/auth/login` | Public. `{username, password}` → `200` + session cookie; `401 INVALID_CREDENTIALS`, `429 ACCOUNT_LOCKED`, `403 PASSWORD_EXPIRED` |
+| POST | `/v1/auth/logout` | Invalidates the session and clears the cookie |
+| GET | `/v1/auth/session` | Current principal, role, session timeouts |
+| GET/POST | `/v1/customers/{customerId}/grants` | List grants / set `{principal_id, role: owner\|editor\|viewer\|null}` (owner or admin) |
+| GET | `/v1/workspace/mockup-v0.8` | Server-authoritative workspace in the v0.8 browser shape: customers, Bastions and clusters with **server IDs**, latest source document, and `ui_state` (`done`/`step`). Hierarchy fields always come from server entities |
+| GET | `/v1/catalog/engine-releases/{engine}` | Release catalog plus policy (`kubespray`: pin = latest-1, retain latest..latest-5) |
 | GET | `/openapi.json` | OpenAPI 3.0 document generated from the implemented routes |
 | GET/POST | `/v1/customers` | List customers granted to the principal / create (code unique per tenant, `409` on duplicate) |
 | GET | `/v1/customers/{customerId}` | Customer with child counts |
@@ -17,20 +27,22 @@ Security model: binds to `127.0.0.1`/`localhost`/`::1` only (other addresses are
 | GET | `/v1/customers/{customerId}/audit-events` | Audit trail (create/update/save/build/download/denied) |
 | GET/POST | `/v1/projects/{projectId}/services` | Services (name unique per project) |
 | GET/POST | `/v1/sites/{siteId}/bastions` | Shared Bastion (Customer/Site). NIC/VLAN fields are rejected with `422`; default NFS export `/playcecloud/data/nfsshare` |
-| GET | `/v1/bastions/{bastionId}` | Bastion plus `referenced_by_clusters` (1:N) |
+| GET/PATCH | `/v1/bastions/{bastionId}` | Bastion plus `referenced_by_clusters` (1:N). PATCH `name`/`host_fqdn`/`nfs_export`/`nfs_validation`; NIC/VLAN fields → `422` |
 | GET/POST | `/v1/services/{serviceId}/clusters` | Clusters; `bastion_id` must belong to the same customer **and** site (`CROSS_CUSTOMER_REFERENCE` / `CROSS_SITE_REFERENCE`, `422`) |
 | GET/PATCH | `/v1/clusters/{clusterId}` | Cluster with `hierarchy` ids, latest revision; PATCH `bastion_id`/`context`/`engine` |
 | GET | `/v1/clusters/{clusterId}/draft` | Latest (or `?revision=N`) planned draft; `ETag: "N"`; includes `networks_normalized` restored from `network_segments`/`network_attachments` |
-| PUT/POST | `/v1/clusters/{clusterId}/draft` | Save a **new immutable revision**. Requires `base_revision` (body) or `If-Match: "N"`; mismatch → `409 REVISION_CONFLICT` with `current_revision`. Body: `design` (normalized) **or** `format: "mockup-v0.8"` + `mockup_spec`. `confirmed: true` requires `wizard_step: 12`. Credential-like keys (`password`, `token`, `kubeconfig`, `private_key`, `ssh_key`, …) → `422`. Compound `/` in `interface`/`bond`/`vlan_interface` → `422`. Unresolved IP/VIP/CSI are allowed |
+| PUT/POST | `/v1/clusters/{clusterId}/draft` | Save a **new immutable revision**. Requires `base_revision` (body) or `If-Match: "N"`; mismatch → `409 REVISION_CONFLICT` with `current_revision`. Body: `design` (normalized) **or** `format: "mockup-v0.8"` + `mockup_spec`; optional `ui_state {done:[0..11], step}`. Content identical to the latest revision (design hash, confirmation, ui_state, source document) is **not** stored again (`unchanged: true`). `confirmed: true` requires `wizard_step: 12`. Credential-like keys (`password`, `token`, `kubeconfig`, `private_key`, `ssh_key`, …) → `422`. Compound `/` in `interface`/`bond`/`vlan_interface` → `422`. Unresolved IP/VIP/CSI are allowed |
 | GET | `/v1/clusters/{clusterId}/revisions` | `planned[]`, `applied` (null in Sprint 01), `observed` (null in Sprint 01) |
-| POST | `/v1/imports/mockup-v0.8` | Explicit v0.8 browser-workspace converter: upserts customer (by code) → site → project → service → Bastion (by browser ref) → cluster and returns server IDs. Existing customer codes owned by other principals → `404` |
+| POST | `/v1/imports/mockup-v0.8` | Explicit v0.8 browser-workspace converter: upserts customer (by code) → site → project → service → Bastion (server ID or browser ref) → cluster and returns server IDs. With `cluster_id` (server ID) the cluster is renamed or moved in place. Existing customer codes owned by other principals → `404`; viewers → `403` |
 | POST | `/v1/build-plans` | Validates a **Step-12-confirmed** revision (`409 DRAFT_NOT_CONFIRMED` otherwise). `operation` must be `install` (`OPERATION_NOT_AVAILABLE` otherwise), `dry_run` must be `true` (`LIVE_EXECUTION_REFUSED`). Returns `202` + `Location` |
 | GET | `/v1/build-plans/{jobId}` | `state`, `history`, `errors`, `install_blockers[]`, `capability`, `storage_source`, `required_assets`, `performance_note` |
 | GET | `/v1/build-plans/{jobId}/download` | `Content-Disposition: attachment` JSON with `plan`, `requirements`, `approved_spec_snapshot`; `package_kind=PLAN_ONLY`, `bundle_installable=false` |
 
 Sprint 01 job states: `DRAFT → VALIDATING → PLAN_ONLY_NOT_READY_FOR_INSTALL` or `BLOCKED` (validation errors or `UNSUPPORTED` capability). Processing is synchronous inside the request; the state history is still persisted. The database enforces `bundle_installable = 0` and forbids `VERIFIED`/`INSTALLABLE` states with `CHECK` constraints.
 
-Install blockers (plan allowed, installation not): `CAPABILITY_UNCONFIRMED`, `OS_RELEASE_UNRESOLVED`, `KUBERNETES_VERSION_NOT_PINNED`, `ARTIFACTS_NOT_RESOLVED` (always, until digests/checksums are resolved), `HA_API_VIP_UNRESOLVED`, `BASTION_UNASSIGNED`, `BASTION_HOST_UNRESOLVED`, `EXTERNAL_CSI_UNRESOLVED`, `NODE_ADDRESS_UNRESOLVED`, `NETWORK_SEGMENTS_UNDEFINED`, `CAPI_MANAGEMENT_UNRESOLVED`.
+Engine release (Kubespray): `design.engine_release` (mockup `kubesprayVersion`) is resolved against `catalog/kubespray-releases.json`. Empty or `승인 릴리스 미지정` → the pinned default (latest-1, currently `v2.31.0`). A tag or line inside the retained window (`v2.32.0`…`v2.27.1`) is accepted. Anything else → `BLOCKED`. A `kubernetes_version` whose minor is not shipped by the resolved release → `BLOCKED`. The plan records tag, commit SHA, role and retention policy, and `requirements.retention` states that every retained line must be kept by the Package Builder.
+
+Install blockers (plan allowed, installation not): `ENGINE_RELEASE_NOT_VERIFIED`, `CAPABILITY_UNCONFIRMED`, `OS_RELEASE_UNRESOLVED`, `KUBERNETES_VERSION_NOT_PINNED`, `ARTIFACTS_NOT_RESOLVED` (always, until digests/checksums are resolved), `HA_API_VIP_UNRESOLVED`, `BASTION_UNASSIGNED`, `BASTION_HOST_UNRESOLVED`, `EXTERNAL_CSI_UNRESOLVED`, `NODE_ADDRESS_UNRESOLVED`, `NETWORK_SEGMENTS_UNDEFINED`, `CAPI_MANAGEMENT_UNRESOLVED`.
 
 `storage_source.label` is `Bastion NFS (검증 전용)` whenever external CSI is unknown and the cluster selected the shared Bastion validation NFS.
 

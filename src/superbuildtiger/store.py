@@ -18,12 +18,15 @@ from .auth import Principal
 from .capabilities import SUPPORTED, UNSUPPORTED, CapabilityCatalog
 from .importers import MOCKUP_FORMAT, find_secret_like_keys, from_mockup_v08
 from .planner import README_TEXT, make_plan, stable_json
+from .releases import EngineReleaseCatalog
 from .validation import ALLOWED_ENGINES, ALLOWED_VLAN, validate
 
 PLAN_ONLY_STATE = "PLAN_ONLY_NOT_READY_FOR_INSTALL"
 BASTION_NFS_LABEL = "Bastion NFS (검증 전용)"
 DEFAULT_NFS_EXPORT = "/playcecloud/data/nfsshare"
 PERFORMANCE_NOTE = "기본 예시이며 실제 장비 성능에 맞춰 튜닝됩니다"
+GRANT_ROLES = ("owner", "editor", "viewer")
+WRITE_ROLES = ("owner", "editor")
 FORBIDDEN_BASTION_FIELDS = {"nics", "nic", "interfaces", "vlan", "vlan_id", "vlans", "bond", "network_attachments"}
 
 
@@ -100,9 +103,14 @@ def _row(r: sqlite3.Row | None) -> dict | None:
 
 
 class Store:
-    def __init__(self, conn: sqlite3.Connection, catalog: CapabilityCatalog | None = None):
+    def __init__(self, conn: sqlite3.Connection, catalog: CapabilityCatalog | None = None,
+                 releases: dict[str, EngineReleaseCatalog] | None = None):
         self.conn = conn
         self.catalog = catalog or CapabilityCatalog.load()
+        if releases is None:
+            ks = EngineReleaseCatalog.load("kubespray")
+            releases = {"kubespray": ks} if ks else {}
+        self.releases = releases
         self._lock = threading.RLock()
 
     # ------------------------------------------------------------------ infra
@@ -142,26 +150,50 @@ class Store:
                  json.dumps(detail, ensure_ascii=False) if detail is not None else None),
             )
 
+    def audit_anonymous(self, actor: str, action: str, outcome: str) -> None:
+        """Auth events (login/logout). Never records passwords."""
+        with self._lock:
+            self.conn.execute(
+                "INSERT INTO audit_events(at, principal_id, customer_id, action, target_kind, target_id, outcome, detail_json) VALUES (?,?,?,?,?,?,?,NULL)",
+                (_now(), str(actor)[:64], None, action, "session", None, outcome))
+
     # ---------------------------------------------------------- authorization
-    def _granted(self, p: Principal, customer_id: str) -> bool:
+    def _grant_role(self, p: Principal, customer_id: str) -> str | None:
+        """'admin' for tenant admins, else the per-customer grant role, else None."""
+        if p.is_admin:
+            r = self._q1("SELECT 1 FROM customers WHERE id=? AND tenant_id=?", (customer_id, p.tenant_id))
+            return "admin" if r else None
         r = self._q1(
-            "SELECT 1 FROM principal_grants g JOIN customers c ON c.id=g.customer_id WHERE g.principal_id=? AND g.customer_id=? AND c.tenant_id=?",
+            "SELECT g.role FROM principal_grants g JOIN customers c ON c.id=g.customer_id WHERE g.principal_id=? AND g.customer_id=? AND c.tenant_id=?",
             (p.id, customer_id, p.tenant_id),
         )
-        return r is not None
+        return r[0] if r else None
 
-    def _require_customer(self, p: Principal, customer_id: str) -> dict:
+    def _granted(self, p: Principal, customer_id: str) -> bool:
+        return self._grant_role(p, customer_id) is not None
+
+    def _check_write(self, p: Principal, customer_id: str, label: str, rid) -> None:
+        role = self._grant_role(p, customer_id)
+        if role not in ("admin", *WRITE_ROLES):
+            self.audit(p, "write", label, str(rid), "denied", customer_id, {"role": role})
+            raise Forbidden("read-only access to this customer", code="READ_ONLY")
+
+    def _require_customer(self, p: Principal, customer_id: str, write: bool = False) -> dict:
         if not isinstance(customer_id, str) or not self._granted(p, customer_id):
             self.audit(p, "access", "customer", str(customer_id), "denied", None)
             raise NotFound("customer not found")
+        if write:
+            self._check_write(p, customer_id, "customer", customer_id)
         return _row(self._q1("SELECT * FROM customers WHERE id=?", (customer_id,)))
 
-    def _scoped(self, p: Principal, table: str, rid: str, label: str) -> dict:
+    def _scoped(self, p: Principal, table: str, rid: str, label: str, write: bool = False) -> dict:
         r = _row(self._q1(f"SELECT * FROM {table} WHERE id=?", (rid,)))
         if r is None or not self._granted(p, r["customer_id"]):
             if r is not None:
                 self.audit(p, "access", label, rid, "denied", None)
             raise NotFound(f"{label} not found")
+        if write:
+            self._check_write(p, r["customer_id"], label, rid)
         return r
 
     # --------------------------------------------------------------- customers
@@ -185,11 +217,38 @@ class Store:
         return self.get_customer(p, cid)
 
     def list_customers(self, p: Principal) -> list[dict]:
-        rows = self._q(
-            "SELECT c.* FROM customers c JOIN principal_grants g ON g.customer_id=c.id WHERE g.principal_id=? AND c.tenant_id=? ORDER BY c.code",
-            (p.id, p.tenant_id),
-        )
+        if p.is_admin:
+            rows = self._q("SELECT c.*, 'admin' AS access_role FROM customers c WHERE c.tenant_id=? ORDER BY c.code", (p.tenant_id,))
+        else:
+            rows = self._q(
+                "SELECT c.*, g.role AS access_role FROM customers c JOIN principal_grants g ON g.customer_id=c.id WHERE g.principal_id=? AND c.tenant_id=? ORDER BY c.code",
+                (p.id, p.tenant_id),
+            )
         return [dict(r) for r in rows]
+
+    def list_grants(self, p: Principal, customer_id: str) -> list[dict]:
+        self._require_customer(p, customer_id)
+        return [dict(r) for r in self._q("SELECT principal_id, role, created_at FROM principal_grants WHERE customer_id=? ORDER BY principal_id", (customer_id,))]
+
+    def set_grant(self, p: Principal, customer_id: str, data: dict) -> dict:
+        self._require_customer(p, customer_id)
+        if self._grant_role(p, customer_id) not in ("admin", "owner"):
+            raise Forbidden("only owner or admin may manage access", code="NOT_OWNER")
+        pid, role = data.get("principal_id"), data.get("role")
+        if not isinstance(pid, str) or not pid.strip() or role not in (*GRANT_ROLES, None):
+            raise Invalid("principal_id required; role one of owner/editor/viewer (null removes)")
+        with self._tx() as c:
+            if role is None:
+                owners = c.execute("SELECT COUNT(*) FROM principal_grants WHERE customer_id=? AND role='owner' AND principal_id<>?", (customer_id, pid)).fetchone()[0]
+                target = c.execute("SELECT role FROM principal_grants WHERE customer_id=? AND principal_id=?", (customer_id, pid)).fetchone()
+                if owners == 0 and target is not None and target[0] == "owner":
+                    raise Conflict("cannot remove the last owner", code="LAST_OWNER")
+                c.execute("DELETE FROM principal_grants WHERE customer_id=? AND principal_id=?", (customer_id, pid))
+            else:
+                c.execute("INSERT INTO principal_grants(principal_id, customer_id, role, created_at) VALUES (?,?,?,?) "
+                          "ON CONFLICT(principal_id, customer_id) DO UPDATE SET role=excluded.role", (pid, customer_id, role, _now()))
+            self.audit(p, "grant", "customer", customer_id, customer_id=customer_id, conn=c, detail={"principal_id": pid, "role": role})
+        return {"items": self.list_grants(p, customer_id)}
 
     def get_customer(self, p: Principal, customer_id: str) -> dict:
         c = self._require_customer(p, customer_id)
@@ -201,7 +260,7 @@ class Store:
 
     # ------------------------------------------------------- project/site/svc
     def create_project(self, p: Principal, customer_id: str, data: dict) -> dict:
-        self._require_customer(p, customer_id)
+        self._require_customer(p, customer_id, write=True)
         errors: list[str] = []
         name = _req_str(data, "name", errors)
         code = _opt_str(data, "code", errors, 64)
@@ -224,7 +283,7 @@ class Store:
         return [dict(r) for r in self._q("SELECT * FROM projects WHERE customer_id=? ORDER BY created_at, id", (customer_id,))]
 
     def create_site(self, p: Principal, customer_id: str, data: dict) -> dict:
-        self._require_customer(p, customer_id)
+        self._require_customer(p, customer_id, write=True)
         errors: list[str] = []
         name = _req_str(data, "name", errors)
         zone = _opt_str(data, "zone", errors)
@@ -244,7 +303,7 @@ class Store:
         return [dict(r) for r in self._q("SELECT * FROM sites WHERE customer_id=? ORDER BY created_at, id", (customer_id,))]
 
     def create_service(self, p: Principal, project_id: str, data: dict) -> dict:
-        prj = self._scoped(p, "projects", project_id, "project")
+        prj = self._scoped(p, "projects", project_id, "project", write=True)
         errors: list[str] = []
         name = _req_str(data, "name", errors)
         env = _opt_str(data, "env", errors, 64)
@@ -265,7 +324,7 @@ class Store:
 
     # ----------------------------------------------------------------- bastion
     def create_bastion(self, p: Principal, site_id: str, data: dict) -> dict:
-        site = self._scoped(p, "sites", site_id, "site")
+        site = self._scoped(p, "sites", site_id, "site", write=True)
         bad = sorted(FORBIDDEN_BASTION_FIELDS & set(data))
         errors: list[str] = []
         if bad:
@@ -313,7 +372,7 @@ class Store:
             raise Invalid("Bastion belongs to a different site; share eligibility requires same site", code="CROSS_SITE_REFERENCE")
 
     def create_cluster(self, p: Principal, service_id: str, data: dict) -> dict:
-        svc = self._scoped(p, "services", service_id, "service")
+        svc = self._scoped(p, "services", service_id, "service", write=True)
         errors: list[str] = []
         name = _req_str(data, "name", errors, 63)
         site_id = _req_str(data, "site_id", errors)
@@ -340,7 +399,7 @@ class Store:
         return self.get_cluster(p, cid)
 
     def update_cluster(self, p: Principal, cluster_id: str, data: dict) -> dict:
-        cl = self._scoped(p, "clusters", cluster_id, "cluster")
+        cl = self._scoped(p, "clusters", cluster_id, "cluster", write=True)
         sets, args = [], []
         if "bastion_id" in data:
             self._check_bastion_ref(p, data["bastion_id"], cl["customer_id"], cl["site_id"])
@@ -438,7 +497,7 @@ class Store:
         return errors
 
     def save_draft(self, p: Principal, cluster_id: str, body: dict) -> dict:
-        cl = self._scoped(p, "clusters", cluster_id, "cluster")
+        cl = self._scoped(p, "clusters", cluster_id, "cluster", write=True)
         if not isinstance(body, dict):
             raise Invalid("body must be object")
         notices: list[str] = []
@@ -467,17 +526,40 @@ class Store:
         if confirmed and step not in (None, 12):
             raise Invalid("confirmed=true requires wizard_step 12 (Step 12 confirmation)")
         source = body.get("source") if isinstance(body.get("source"), str) else ("mockup-v0.8" if "mockup_spec" in body else "api")
+        ui_state = body.get("ui_state")
+        if ui_state is not None:
+            done, ustep = (ui_state.get("done"), ui_state.get("step")) if isinstance(ui_state, dict) else (None, None)
+            if (not isinstance(done, list) or not all(isinstance(i, int) and 0 <= i <= 11 for i in done)
+                    or not isinstance(ustep, int) or not 0 <= ustep <= 11):
+                raise Invalid("ui_state: {done: [0..11], step: 0..11}")
+            ui_state = {"done": sorted(set(done)), "step": ustep}
+        ui_text = stable_json(ui_state) if ui_state is not None else None
+        source_doc = stable_json(body["mockup_spec"]) if "mockup_spec" in body else None
         design_text = stable_json(design)
         sha = hashlib.sha256(design_text.encode("utf-8")).hexdigest()
         with self._tx() as c:
-            cur = c.execute("SELECT COALESCE(MAX(revision),0) FROM draft_revisions WHERE cluster_id=?", (cluster_id,)).fetchone()[0]
+            last = c.execute("SELECT revision, design_sha256, confirmed, ui_state_json, source_document_json FROM draft_revisions "
+                             "WHERE cluster_id=? ORDER BY revision DESC LIMIT 1", (cluster_id,)).fetchone()
+            cur = last["revision"] if last else 0
             if base != cur:
                 raise Conflict("draft was changed by someone else; reload and merge", code="REVISION_CONFLICT",
                                details={"current_revision": cur, "base_revision": base})
+            unchanged = bool(last) and (last["design_sha256"], bool(last["confirmed"]), last["ui_state_json"], last["source_document_json"]) == \
+                (sha, confirmed, ui_text, source_doc)
+        if unchanged:
+            out = self.get_draft(p, cluster_id, cur)
+            out["unchanged"] = True
+            out["converter_notices"] = notices
+            return out
+        with self._tx() as c:
+            cur2 = c.execute("SELECT COALESCE(MAX(revision),0) FROM draft_revisions WHERE cluster_id=?", (cluster_id,)).fetchone()[0]
+            if cur2 != cur:
+                raise Conflict("draft was changed by someone else; reload and merge", code="REVISION_CONFLICT",
+                               details={"current_revision": cur2, "base_revision": base})
             rev = cur + 1
             rid = c.execute(
-                "INSERT INTO draft_revisions(cluster_id, revision, design_json, design_sha256, confirmed, wizard_step, source, created_by, created_at) VALUES (?,?,?,?,?,?,?,?,?)",
-                (cluster_id, rev, design_text, sha, int(confirmed), step if step else (12 if confirmed else None), source, p.id, _now()),
+                "INSERT INTO draft_revisions(cluster_id, revision, design_json, design_sha256, confirmed, wizard_step, source, created_by, created_at, ui_state_json, source_document_json) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                (cluster_id, rev, design_text, sha, int(confirmed), step if step else (12 if confirmed else None), source, p.id, _now(), ui_text, source_doc),
             ).lastrowid
             for pos, n in enumerate(design.get("networks", [])):
                 sid = c.execute(
@@ -500,6 +582,7 @@ class Store:
             self.audit(p, "save_draft", "cluster", cluster_id, customer_id=cl["customer_id"], conn=c,
                        detail={"revision": rev, "confirmed": confirmed, "sha256": sha})
         out = self.get_draft(p, cluster_id, rev)
+        out["unchanged"] = False
         out["converter_notices"] = notices
         return out
 
@@ -537,6 +620,8 @@ class Store:
             "created_at": r["created_at"],
             "design": json.loads(r["design_json"]),
             "networks_normalized": self._networks_from_tables(r["id"]),
+            "ui_state": json.loads(r["ui_state_json"]) if r["ui_state_json"] else None,
+            "has_source_document": r["source_document_json"] is not None,
             "kind": "planned",
         }
 
@@ -597,7 +682,7 @@ class Store:
             return {"label": "미정 (외부 CSI 확정 필요)", "kind": "UNRESOLVED", "path": None, "production": False}
         return {"label": f"외부 CSI: {c.get('csi')}", "kind": "CUSTOMER_STORAGE", "path": None, "production": True}
 
-    def _install_blockers(self, spec: dict, cap: dict) -> list[dict]:
+    def _install_blockers(self, spec: dict, cap: dict, engine_release: dict | None = None) -> list[dict]:
         c = spec["cluster"]
         nodes = c.get("nodes") or {}
         out: list[dict] = []
@@ -610,7 +695,10 @@ class Store:
         if not c.get("os_release"):
             add("OS_RELEASE_UNRESOLVED", "Exact OS release is not fixed")
         if not c.get("kubernetes_version"):
-            add("KUBERNETES_VERSION_NOT_PINNED", "Kubernetes version is not pinned")
+            hint = f" (release {engine_release['tag']} default: {engine_release.get('kubernetes_default')})" if engine_release and engine_release.get("tag") else ""
+            add("KUBERNETES_VERSION_NOT_PINNED", "Kubernetes version is not pinned" + hint)
+        if engine_release and engine_release.get("resolved") and not engine_release.get("playce_verified"):
+            add("ENGINE_RELEASE_NOT_VERIFIED", f"{engine_release['engine']} {engine_release['tag']} ({engine_release['role']}) is upstream metadata only; Playce verification pending")
         add("ARTIFACTS_NOT_RESOLVED", "OCI image digests, OS repository closure, Helm charts and checksums have not been resolved or verified")
         try:
             cp = int(nodes.get("control_plane", 0))
@@ -639,7 +727,7 @@ class Store:
         cluster_id = body.get("cluster_id")
         if not isinstance(cluster_id, str):
             raise Invalid("cluster_id required")
-        cl = self._scoped(p, "clusters", cluster_id, "cluster")
+        cl = self._scoped(p, "clusters", cluster_id, "cluster", write=True)
         operation = body.get("operation", "install")
         if operation != "install":
             raise Invalid("only operation=install planning is available; upgrades require read-only discovery first",
@@ -666,7 +754,20 @@ class Store:
         errors = list(result["errors"])
         if cap["status"] == UNSUPPORTED:
             errors.append("capability: " + "; ".join(cap["reasons"]))
-        blockers = self._install_blockers(spec, cap)
+        engine_release = None
+        rel_cat = self.releases.get(c.get("engine"))
+        if rel_cat:
+            res = rel_cat.resolve(draft["design"].get("engine_release"))
+            engine_release = res.as_dict(rel_cat)
+            if not res.ok:
+                errors.append("engine_release: " + res.error)
+            else:
+                kv = (c.get("kubernetes_version") or "").lstrip("v")
+                minors = res.line.get("kubernetes_minors")
+                if kv and minors and ".".join(kv.split(".")[:2]) not in minors:
+                    errors.append(f"kubernetes_version {c['kubernetes_version']} is not provided by {res.line['tag']} (supports {', '.join(minors)})")
+            spec["cluster"]["engine_release"] = engine_release
+        blockers = self._install_blockers(spec, cap, engine_release)
         storage = self.storage_source(spec)
         plan = reqs = None
         if errors:
@@ -678,6 +779,12 @@ class Store:
             plan["storage_source"] = storage
             plan["performance_note"] = PERFORMANCE_NOTE
             plan["spec_revision"] = draft["revision"]
+            plan["engine_release"] = engine_release
+            if rel_cat:
+                reqs["retention"] = {
+                    "policy": rel_cat.policy_summary(),
+                    "requirement": "Package Builder must keep offline assets for every retained release line, not only the pinned one",
+                }
             plan["job_id"] = job_id
             state = PLAN_ONLY_STATE
         history.append({"state": state, "at": _now()})
@@ -686,6 +793,7 @@ class Store:
             "warnings": result["warnings"],
             "install_blockers": blockers,
             "capability": cap,
+            "engine_release": engine_release,
             "storage_source": storage,
             "performance_note": PERFORMANCE_NOTE,
             "required_assets": {
@@ -731,6 +839,7 @@ class Store:
             "warnings": payload.get("warnings", []),
             "install_blockers": payload.get("install_blockers", []),
             "capability": payload.get("capability"),
+            "engine_release": payload.get("engine_release"),
             "storage_source": payload.get("storage_source"),
             "required_assets": payload.get("required_assets"),
             "performance_note": payload.get("performance_note"),
@@ -781,7 +890,7 @@ class Store:
         site_name = (cu_in.get("site") or spec.get("site") or "미정 현장").strip()
         existing = _row(self._q1("SELECT * FROM customers WHERE tenant_id=? AND code=?", (p.tenant_id, code)))
         if existing:
-            customer = self._require_customer(p, existing["id"])
+            customer = self._require_customer(p, existing["id"], write=True)
         else:
             customer = self.create_customer(p, {"code": code, "name": cname})
         cid = customer["id"]
@@ -801,7 +910,10 @@ class Store:
         bastion_id = None
         if b_in.get("ref") or b_in.get("name"):
             ref = str(b_in.get("ref") or b_in.get("name"))
-            b = _row(self._q1("SELECT * FROM bastions WHERE customer_id=? AND external_ref=?", (cid, ref)))
+            b = _row(self._q1("SELECT * FROM bastions WHERE id=? AND customer_id=?", (ref, cid))) \
+                or _row(self._q1("SELECT * FROM bastions WHERE customer_id=? AND external_ref=?", (cid, ref)))
+            if b is not None and b["site_id"] != site["id"]:
+                raise Invalid("Bastion belongs to a different site", code="CROSS_SITE_REFERENCE")
             if b is None:
                 b = self.create_bastion(p, site["id"], {
                     "name": b_in.get("name") or ref, "host_fqdn": b_in.get("host") or None, "external_ref": ref,
@@ -816,8 +928,26 @@ class Store:
                         self.audit(p, "update", "bastion", b["id"], customer_id=cid, conn=c)
             bastion_id = b["id"]
         clname = str(spec.get("cluster")).strip()
-        cl = _row(self._q1("SELECT * FROM clusters WHERE service_id=? AND name=?", (svc["id"], clname)))
         engine = spec.get("engine") if spec.get("engine") in ALLOWED_ENGINES else "kubespray"
+        cl = None
+        if body.get("cluster_id"):
+            # Browser already holds a server cluster ID: update that cluster (rename / move service) in place.
+            cl = self._scoped(p, "clusters", str(body["cluster_id"]), "cluster", write=True)
+            if cl["customer_id"] != cid:
+                raise Invalid("cluster_id belongs to another customer", code="CROSS_CUSTOMER_REFERENCE")
+            if (cl["service_id"], cl["name"], cl["site_id"]) != (svc["id"], clname, site["id"]):
+                clash = self._q1("SELECT id FROM clusters WHERE service_id=? AND name=? AND id<>?", (svc["id"], clname, cl["id"]))
+                if clash:
+                    raise Conflict("another cluster with this name exists in the service", code="CLUSTER_EXISTS")
+                if bastion_id:
+                    self._check_bastion_ref(p, bastion_id, cid, site["id"])
+                with self._tx() as c:
+                    c.execute("UPDATE clusters SET service_id=?, name=?, site_id=?, bastion_id=? WHERE id=?",
+                              (svc["id"], clname, site["id"], bastion_id, cl["id"]))
+                    self.audit(p, "update", "cluster", cl["id"], customer_id=cid, conn=c,
+                               detail={"service_id": svc["id"], "name": clname, "site_id": site["id"]})
+        else:
+            cl = _row(self._q1("SELECT * FROM clusters WHERE service_id=? AND name=?", (svc["id"], clname)))
         if cl is None:
             cl = self.create_cluster(p, svc["id"], {"name": clname, "site_id": site["id"], "engine": engine,
                                                     "context": spec.get("context"), "bastion_id": bastion_id})
@@ -828,3 +958,67 @@ class Store:
             "bastion_id": bastion_id, "cluster_id": cl["id"], "latest_revision": cl["latest_revision"],
             "latest_confirmed": cl["latest_confirmed"],
         }
+
+    # ------------------------------------------------------------- bastion edit
+    def update_bastion(self, p: Principal, bastion_id: str, data: dict) -> dict:
+        b = self._scoped(p, "bastions", bastion_id, "bastion", write=True)
+        bad = sorted(FORBIDDEN_BASTION_FIELDS & set(data or {}))
+        if bad:
+            raise Invalid(f"Bastion does not take NIC/VLAN topology fields: {', '.join(bad)}")
+        errors: list[str] = []
+        sets, args = [], []
+        for key, col in (("name", "name"), ("host_fqdn", "host_fqdn"), ("nfs_export", "nfs_export"), ("purpose", "purpose")):
+            if key in data:
+                v = _opt_str(data, key, errors)
+                if key == "name" and not v:
+                    errors.append("name: required")
+                if key == "nfs_export" and not v:
+                    v = DEFAULT_NFS_EXPORT
+                sets.append(f"{col}=?")
+                args.append(v)
+        if "nfs_validation" in data:
+            sets.append("nfs_validation=?"); args.append(int(bool(data["nfs_validation"])))
+        if errors:
+            raise Invalid("invalid bastion", details=errors)
+        if sets:
+            with self._tx() as c:
+                c.execute(f"UPDATE bastions SET {', '.join(sets)} WHERE id=?", (*args, bastion_id))
+                self.audit(p, "update", "bastion", bastion_id, customer_id=b["customer_id"], conn=c,
+                           detail={k: data[k] for k in data if k in ("name", "host_fqdn", "nfs_export", "purpose", "nfs_validation")})
+        return self.get_bastion(p, bastion_id)
+
+    # -------------------------------------------------------- workspace export
+    def workspace_mockup(self, p: Principal) -> dict:
+        """Server-authoritative workspace in the v0.8 browser shape (server IDs everywhere)."""
+        customers, bastions, clusters = [], [], []
+        for cu in self.list_customers(p):
+            site = self._q1("SELECT * FROM sites WHERE customer_id=? ORDER BY created_at, id LIMIT 1", (cu["id"],))
+            customers.append({"id": cu["id"], "code": cu["code"], "name": cu["name"], "site": site["name"] if site else "",
+                              "description": "", "status": "활성", "access_role": cu.get("access_role")})
+            for b in self._q("SELECT * FROM bastions WHERE customer_id=? ORDER BY created_at, id", (cu["id"],)):
+                bastions.append({"id": b["id"], "customerId": cu["id"], "name": b["name"], "host": b["host_fqdn"] or "",
+                                 "nfsExport": b["nfs_export"], "role": "install-upgrade-kubectl"})
+            for cl in self._q(
+                "SELECT cl.*, s.name AS svc_name, s.env AS svc_env, pj.name AS prj_name, pj.code AS prj_code, pj.build_year, st.name AS site_name "
+                "FROM clusters cl JOIN services s ON s.id=cl.service_id JOIN projects pj ON pj.id=s.project_id JOIN sites st ON st.id=cl.site_id "
+                "WHERE cl.customer_id=? ORDER BY cl.created_at, cl.id", (cu["id"],)):
+                d = self._q1("SELECT * FROM draft_revisions WHERE cluster_id=? ORDER BY revision DESC LIMIT 1", (cl["id"],))
+                spec = json.loads(d["source_document_json"]) if d is not None and d["source_document_json"] else {}
+                ui = json.loads(d["ui_state_json"]) if d is not None and d["ui_state_json"] else {"done": [], "step": 0}
+                b = self._q1("SELECT * FROM bastions WHERE id=?", (cl["bastion_id"],)) if cl["bastion_id"] else None
+                spec.update({  # hierarchy always from server entities
+                    "customer": cu["name"], "customerId": cu["id"], "project": cl["prj_name"], "projectCode": cl["prj_code"] or "",
+                    "year": str(cl["build_year"] or spec.get("year") or ""), "service": cl["svc_name"], "site": cl["site_name"],
+                    "cluster": cl["name"], "context": cl["context"] or spec.get("context") or "", "engine": cl["engine"],
+                    "bastionRef": cl["bastion_id"], "bastionHost": (b["host_fqdn"] if b and b["host_fqdn"] else "미정 (추후 변경 가능)"),
+                    "bastionExport": b["nfs_export"] if b else DEFAULT_NFS_EXPORT,
+                })
+                if d is not None and d["confirmed"] and 11 not in ui["done"]:
+                    ui["done"] = sorted(set(ui["done"]) | {11})
+                clusters.append({"uid": cl["id"], "spec": spec, "done": ui["done"], "step": ui["step"],
+                                 "revision": d["revision"] if d is not None else 0,
+                                 "confirmed": bool(d["confirmed"]) if d is not None else False,
+                                 "has_draft": d is not None})
+        return {"schemaVersion": "0.7", "source": "server", "principal": p.id, "role": p.role,
+                "customers": customers, "bastions": bastions, "clusters": clusters,
+                "notice": "Server is the source of truth; browser localStorage is a cache only."}

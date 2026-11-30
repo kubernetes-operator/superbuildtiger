@@ -38,14 +38,23 @@ PYTHONPATH=src python3 -m superbuildtiger.cli build-plan \
 ### Local planning API + UI (Sprint 01)
 
 ```bash
-PYTHONPATH=src python3 -m superbuildtiger.cli serve --port 8765 --db out/superbuildtiger-dev.sqlite3
+# 1) Create the first account yourself (interactive prompt; the password is never passed on the command line)
+PYTHONPATH=src python3 -m superbuildtiger.cli user add <username> --role admin --users-file var/auth/users.json
+# 2) Run the loopback-only server
+PYTHONPATH=src python3 -m superbuildtiger.cli serve --port 8765 --db out/superbuildtiger-dev.sqlite3 --users-file var/auth/users.json
 # or: make serve
-# UI:      http://127.0.0.1:8765/            (v0.8 mockup + API bridge)
+# UI:      http://127.0.0.1:8765/            (login → server-authoritative workspace)
 # OpenAPI: http://127.0.0.1:8765/openapi.json
 # Remote dev server: ssh -L 8765:127.0.0.1:8765 USER@DEV-SERVER
 ```
 
-The server binds to loopback only and has **no authentication provider** yet (single development principal), so never expose it. Opened as a static file, the mockup still runs offline in its original simulation mode. When it is served by `serve`, `Installer 생성` saves the customer/cluster hierarchy and a Step-12-confirmed draft revision, then calls `POST /v1/build-plans`. The result is a **Build Plan** (`PLAN_ONLY_NOT_READY_FOR_INSTALL` or `BLOCKED`, `bundle_installable=false`) that you can download as JSON. It is not a verified installable Air-gap bundle. API reference: `docs/11-api-contract.md` §0. Sprint log: `docs/15-dev-log-sprint-01.md`.
+- **Login**: password file (`var/auth/users.json`, chmod 600, PBKDF2-SHA256, gitignored). Policy: ≥12 characters, 3 of 4 character classes, 90-day expiry, last 5 passwords not reusable, 5 failures → 15-minute lock, 30-minute idle / 8-hour maximum session. Manage accounts with `superbuildtiger user add|passwd|disable|enable|list`.
+- **Authorization**: `admin` sees every customer; `user` sees only granted customers (`owner`/`editor`/`viewer`).
+- **Server is the source of truth**: after login the UI loads the server workspace (server IDs) and autosaves edits as immutable draft revisions. Conflicting edits get `409` plus a choice: reload or save as a new revision. Browser-only designs can be migrated on first login.
+- **Kubespray releases**: `catalog/kubespray-releases.json`. The default pin is latest-1 (`v2.31.0`), and the retained lines are latest..latest-5 (`v2.32.0` … `v2.27.1`). See `docs/adr/0005-kubespray-release-policy.md`.
+- **Output**: `Installer 생성` produces a **Build Plan** only (`PLAN_ONLY_NOT_READY_FOR_INSTALL` or `BLOCKED`, `bundle_installable=false`), not a verified Air-gap bundle.
+- The server binds to loopback only (plain HTTP, no TLS yet). The SQLite store is **not encrypted** (backlog). Opened as a static file, the mockup still runs offline in simulation mode.
+- API reference: `docs/11-api-contract.md` §0. Sprint log and backlog: `docs/15-dev-log-sprint-01.md`. Browser E2E: `NODE_PATH=<node_modules with playwright> bash scripts/run_e2e.sh`.
 
 `build-plan` creates **metadata only**. It does not download images or produce a ready-to-install offline bundle. CLI stubs deliberately reject an actual `install` operation; see `docs/06-security-and-safety.md`.
 

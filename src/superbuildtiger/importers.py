@@ -15,7 +15,7 @@ _MAPPED = {
     "cluster", "context", "engine", "installMode", "os", "arch", "apiEndpoint", "gatewayAddress",
     "cni", "storage", "externalCsiName", "cp", "workers", "networkNodes", "infraNodes", "monitor",
     "metrics", "gateway", "podCidr", "svcCidr", "validation", "bundle", "policy", "bastionNfs",
-    "physicalNetworks", "routing", "physicalMtu", "kubernetesVersion",
+    "physicalNetworks", "routing", "physicalMtu", "kubernetesVersion", "kubesprayVersion",
 }
 # Hierarchy fields: authoritative copies live in server entities, not in the design.
 _HIERARCHY = {
@@ -24,7 +24,7 @@ _HIERARCHY = {
 }
 # Known UI/planning hints carried as-is (not yet normalized in Sprint 01).
 _KNOWN_UI = {
-    "environment", "provider", "management", "kubesprayVersion", "runner", "profile", "cpCpu", "cpMem",
+    "environment", "provider", "management", "runner", "profile", "cpCpu", "cpMem",
     "workerCpu", "workerMem", "nic", "nfsServer", "pvcSize", "networkIsolation", "tuning", "apiTiming",
     "gatewayTiming", "bastionUsage",
 }
@@ -125,6 +125,7 @@ def from_mockup_v08(spec: dict) -> tuple[dict, list[str]]:
         "os_release": os_release,
         "arch": spec.get("arch") or "",
         "kubernetes_version": spec.get("kubernetesVersion") or "",
+        "engine_release": spec.get("kubesprayVersion") if spec.get("engine", "kubespray") == "kubespray" else None,
         "api_endpoint": None if _blank(spec.get("apiEndpoint")) else spec["apiEndpoint"],
         "gateway_endpoint": None if _blank(spec.get("gatewayAddress")) else spec["gatewayAddress"],
         "cni": spec.get("cni") or None,

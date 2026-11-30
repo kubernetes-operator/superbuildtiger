@@ -879,7 +879,7 @@ function netEvents(){document.addEventListener('click',e=>{let btn=e.target.clos
  for(const ev of ['input','change'])document.addEventListener(ev,e=>{const el=e.target;if(el.hasAttribute('data-v7-net')){const n=s().physicalNetworks?.[+el.dataset.v7Net];if(!n)return;const key=el.dataset.v7Key;n[key]=key==='mtu'?Number(el.value)||1500:el.value;if(key==='vlanMode'&&el.value==='untagged')n.vlan='';if(ev==='change'&&key==='vlanMode')renderWizard();if(ev==='change'&&key==='role'){renderLive()}saveSoon()}
  if(el.hasAttribute('data-v7-map')){const n=s().physicalNetworks?.[+el.dataset.v7Map];const m=n?.nodeAttachments?.[+el.dataset.v7Mi];if(!m)return;m[el.dataset.v7Key]=el.value;n.nodeNic=n.nodeAttachments.find(x=>x.interface)?.interface||'';n.switchPort=n.nodeAttachments.find(x=>x.switchPort)?.switchPort||'';saveSoon()}})}
 function exports07(){const bar=$7('v05-autosave')?.parentElement;if(!bar)return;bar.insertAdjacentHTML('beforeend','<button class="btn small" id="v7-export">고객·전체 작업 저장 (.json)</button><button class="btn small" id="v7-import">통합 작업 불러오기</button><input id="v7-file" type="file" accept=".json,application/json" style="display:none">');$7('v7-export').onclick=()=>{const result={schemaVersion:'0.7',exportedAt:new Date().toISOString(),selectedCustomer,customers:catalog,bastions,clusters:clusters.map(c=>({uid:c.uid,spec:c.spec,base:c.base,done:[...c.done],step:c.step})),notice:'UX 목업 데이터이며 kubeconfig와 Secret은 포함하지 않음'};saveBlob(JSON.stringify(result,null,2),'playce-kube-all-customers-workspace-v0.7.json','application/json;charset=utf-8')};$7('v7-import').onclick=()=>$7('v7-file').click();$7('v7-file').onchange=async ev=>{try{const f=ev.target.files[0];if(!f)return;if(f.size>8e6)throw Error('8MB 이하 JSON만 지원합니다.');const data=JSON.parse(await f.text());if(data.schemaVersion!=='0.7'||!Array.isArray(data.customers)||!Array.isArray(data.bastions)||!Array.isArray(data.clusters)||!data.clusters.length)throw Error('v0.7 통합 작업 파일을 선택하세요.');catalog=data.customers;bastions=data.bastions;clusters=data.clusters.map((c,i)=>({uid:String(c.uid||'import-'+i),spec:c.spec,base:c.base||copy(c.spec),done:new Set(c.done||[]),step:Math.min(11,Math.max(0,+c.step||0))}));selectedCustomer=catalog.some(z=>z.id===data.selectedCustomer)?data.selectedCustomer:catalog[0].id;active=(currentClusters()[0]||clusters[0]).uid;syncRefs();renderAll();renderCustomer();saveRegistry();autosaveClusters();toast('전체 고객·Bastion·클러스터 설계가 복원되었습니다.')}catch(e){toast(e.message||'불러오기 실패')}ev.target.value=''};}
-function boot(){initCatalog();initializeNetworks();initializeUI();patchBody();netEvents();exports07();renderAll();renderCustomer();show('runner');window.PlayceV07={currentClusters,customers:()=>catalog,bastions:()=>bastions,selectedCustomerId:()=>selectedCustomer};
+function boot(){initCatalog();initializeNetworks();initializeUI();patchBody();netEvents();exports07();renderAll();renderCustomer();show('runner');window.PlayceV07={currentClusters,customers:()=>catalog,bastions:()=>bastions,selectedCustomerId:()=>selectedCustomer,/* v0.9: replace browser state with the server-authoritative workspace (server IDs) */loadWorkspace:(data)=>{if(!data||!Array.isArray(data.customers)||!data.customers.length)return false;catalog=data.customers;bastions=data.bastions||[];clusters=(data.clusters||[]).map(c=>{const sp=Object.assign(newSpec(c.spec&&c.spec.cluster||'prod-a'),c.spec||{});return {uid:String(c.uid),spec:sp,base:copy(sp),done:new Set(c.done||[]),step:Math.min(11,Math.max(0,+c.step||0))}});const pick=[data.selectedCustomer,selectedCustomer].find(id=>id&&catalog.some(z=>z.id===id))||(clusters[0]&&clusters[0].spec.customerId)||catalog[0].id;selectedCustomer=pick;const act=clusters.find(c=>c.uid===data.active)||currentClusters()[0]||clusters[0];if(act){active=act.uid;selectedCustomer=act.spec.customerId}else if(bastions.some(b=>b.customerId===selectedCustomer)){active=makeClusterForCustomer(selectedCustomer).uid}else return false;initializeNetworks();syncRefs();renderAll();renderCustomer();saveRegistry();return true}};
  const navRunner=document.querySelector('.nav [data-view="runner"]');if(navRunner)navRunner.innerHTML='<span>03</span> Installer 실행 화면';
  toast('v0.7: 고객별 작업공간과 공용 Bastion 관리, NIC/VLAN 분리 입력이 추가되었습니다.');}
 if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',boot);else boot();
@@ -950,7 +950,7 @@ function addUI(){
 if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',addUI);else addUI();
 })();
 </script>
-<!-- v0.9 Sprint 01: local Build Plan API bridge (appended; v0.8 UI above unchanged) -->
+<!-- v0.9 Sprint 01: local Build Plan API bridge (appended; v0.8 UI above unchanged except PlayceV07.loadWorkspace hook) -->
 <style>
 .v9-panel{margin-top:16px;border:2px solid #111;background:#fff;padding:14px}
 .v9-row{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin:10px 0}
@@ -958,64 +958,160 @@ if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',
 .v9-state.blocked{background:#fff1f1;border-color:#a00;color:#700}
 .v9-grid{display:grid;grid-template-columns:minmax(130px,200px) 1fr;border:1px solid #ccc}.v9-grid>div{padding:7px 10px;border-bottom:1px solid #ddd}
 .v9-list{margin:6px 0 0;padding-left:18px;font-size:12px;line-height:1.6}
+.v9-overlay{position:fixed;inset:0;background:rgba(20,20,20,.55);display:flex;align-items:center;justify-content:center;z-index:9999}
+.v9-dialog{background:#fff;border:2px solid #111;padding:22px;width:min(440px,calc(100vw - 32px));max-height:calc(100vh - 32px);overflow:auto}
+.v9-dialog h2{margin:0 0 6px}.v9-dialog .field{margin:10px 0}.v9-dialog input{width:100%;box-sizing:border-box}
+.v9-err{color:#900;font-size:12px;min-height:16px;margin-top:6px}
+.v9-sync{display:inline-flex;gap:8px;align-items:center;font-size:12px}
+.v9-banner{border:2px solid #a00;background:#fff4f4;padding:10px 12px;margin:10px 0;font-size:13px}
 @media(max-width:850px){.v9-grid{grid-template-columns:1fr}}
 </style>
 <script>
-/* v0.9 Local API bridge (Sprint 01). Connects the v0.8 "Installer 생성" CTA to the loopback
-   Build Plan API when this page is served by `superbuildtiger serve`. Opened as a static file
-   (file://, set_content) it stays in the original v0.8 simulation mode. Output is PLAN ONLY. */
+/* v0.9 Local API bridge (Sprint 01b). Served by `superbuildtiger serve`, the page requires a password-file
+   login, loads the SERVER-AUTHORITATIVE workspace (server IDs), autosaves edits as draft revisions with
+   optimistic locking, and turns "Installer 생성" into a PLAN-ONLY Build Plan request. Opened as a static
+   file it stays in the original offline v0.8 simulation. No credentials are stored in the browser. */
 (function(){
 'use strict';
-const API={on:false,info:null,lastJob:null,known:{}};
+const API={on:false,info:null,session:null,lastJob:null,known:{},sigs:{},excluded:new Set(),autosync:false,
+  timer:0,chain:Promise.resolve(),conflict:null,releases:null,lastSavedAt:null};
 const NFS_DEFAULT='/playcecloud/data/nfsshare';
 function el(id){return document.getElementById(id);}
 function h(v){return String(v===null||v===undefined?'미정':v).replace(/[&<>"']/g,ch=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));}
+function v7(){return window.PlayceV07||{};}
+function isServerId(id,prefix){return typeof id==='string'&&id.startsWith(prefix+'-');}
 async function call(method,path,body){
   const opt={method,credentials:'same-origin',headers:{}};
   if(body!==undefined){opt.headers['Content-Type']='application/json';opt.body=JSON.stringify(body);}
   const r=await fetch(path,opt);let data=null;try{data=await r.json();}catch(e){}
+  if(r.status===401&&!path.startsWith('/v1/auth/login')&&API.on){API.autosync=false;showLogin('세션이 만료되었거나 로그인이 필요합니다.');}
   if(!r.ok){const err=new Error((data&&data.message)||('HTTP '+r.status));err.status=r.status;err.data=data;throw err;}
   return data;
 }
+function customerOf(x){return (v7().customers?v7().customers():[]).find(c=>c.id===x.customerId)||{};}
+function bastionOf(x){return (v7().bastions?v7().bastions():[]).find(b=>b.id===x.bastionRef)||null;}
+function readOnly(x){return customerOf(x).access_role==='viewer';}
 function payloadFor(cl){
-  const x=cl.spec,v7=window.PlayceV07;
-  const co=(v7&&v7.customers?v7.customers():[]).find(c=>c.id===x.customerId)||{};
-  const bs=(v7&&v7.bastions?v7.bastions():[]).find(b=>b.id===x.bastionRef)||null;
-  return {
-    customer:{code:co.code||x.customerId||'UNKNOWN',name:co.name||x.customer||'미정 고객',site:co.site||x.site||''},
+  const x=cl.spec,co=customerOf(x),bs=bastionOf(x);
+  const p={customer:{code:co.code||x.customerId||'UNKNOWN',name:co.name||x.customer||'미정 고객',site:co.site||x.site||''},
     bastion:bs?{ref:bs.id,name:bs.name,host:bs.host||null,nfs_export:bs.nfsExport||NFS_DEFAULT}:{},
-    spec:JSON.parse(JSON.stringify(x))
-  };
+    spec:JSON.parse(JSON.stringify(x))};
+  if(isServerId(cl.uid,'CLU'))p.cluster_id=cl.uid;
+  return p;
 }
-/* Upsert hierarchy, then save a new DraftRevision with optimistic locking. */
+function sigOf(cl){const x=cl.spec;return JSON.stringify([x,[...cl.done].sort((a,b)=>a-b),cl.step,customerOf(x),bastionOf(x)]);}
+function rememberAll(){for(const cl of clusters)API.sigs[cl.uid]=sigOf(cl);}
+/* Upsert hierarchy, then save a DraftRevision (unchanged content is deduplicated by the server). */
 async function saveCluster(cl,forceBase){
   const imp=await call('POST','/v1/imports/mockup-v0.8',payloadFor(cl));
-  const k=API.known[cl.uid];
-  const base=forceBase!==undefined?forceBase:(k&&k.cluster_id===imp.cluster_id?k.revision:imp.latest_revision);
+  const k=API.known[imp.cluster_id];
+  const base=forceBase!==undefined?forceBase:(k?k.revision:imp.latest_revision);
   const confirmed=cl.done.has(11);
   const d=await call('POST',`/v1/clusters/${encodeURIComponent(imp.cluster_id)}/draft`,{
     base_revision:base,confirmed,wizard_step:confirmed?12:Math.min(12,(cl.step||0)+1),
+    ui_state:{done:[...cl.done].filter(i=>i>=0&&i<=11),step:Math.min(11,Math.max(0,cl.step||0))},
     format:'mockup-v0.8',mockup_spec:payloadFor(cl).spec,source:'mockup-v0.8-ui'});
-  API.known[cl.uid]={cluster_id:imp.cluster_id,customer_id:imp.customer_id,revision:d.revision,confirmed:d.confirmed};
+  API.known[imp.cluster_id]={revision:d.revision,confirmed:d.confirmed};
   return {imp,draft:d};
 }
-function conflictHelp(e,cl){
-  if(e.status===409&&e.data&&e.data.error==='REVISION_CONFLICT'){
-    const cur=e.data.details&&e.data.details.current_revision;
-    setStatus(`저장 충돌(409): 서버 최신 revision ${cur}, 이 화면의 기준 revision ${e.data.details&&e.data.details.base_revision}. 다른 곳에서 변경되었습니다.`,true);
-    const box=el('v9-conflict');box.innerHTML=`<button type="button" class="btn small" id="v9-conflict-retry">서버 최신 rev ${h(cur)} 기준으로 새 revision 저장</button>`;
-    el('v9-conflict-retry').onclick=async()=>{box.innerHTML='';try{const r=await saveCluster(cl,cur);setStatus(`저장 완료 · ${r.imp.cluster_id} rev ${r.draft.revision}`);}catch(err){setStatus('저장 실패: '+err.message,true);}};
-    return true;
-  }
-  return false;
-}
+function setSync(text,bad){const s=el('v9-sync-state');if(s){s.textContent=text;s.style.color=bad?'#900':'';}}
 function setStatus(t,bad){const s=el('v9-api-status');if(s){s.textContent=t;s.style.color=bad?'#900':'';}}
+function showConflict(cl,e){
+  const cur=e.data&&e.data.details&&e.data.details.current_revision;
+  API.conflict={uid:cl.uid,cur};API.autosync=false;
+  const b=el('v9-sync-banner');if(!b)return;b.style.display='block';
+  b.innerHTML=`<b>저장 충돌 (409)</b> · 클러스터 <b>${h(cl.spec.cluster)}</b>가 다른 곳에서 변경되었습니다 (서버 최신 revision ${h(cur)}). 자동 저장을 멈췄습니다.
+   <div class="v9-row"><button type="button" class="btn small" id="v9-conflict-reload">서버 최신 불러오기 (내 변경 버림)</button>
+   <button type="button" class="btn small" id="v9-conflict-overwrite">내 변경을 새 revision으로 저장</button></div>`;
+  el('v9-conflict-reload').onclick=async()=>{b.style.display='none';API.conflict=null;delete API.known[cl.uid];await reloadWorkspace();};
+  el('v9-conflict-overwrite').onclick=async()=>{b.style.display='none';API.conflict=null;try{await saveCluster(cl,cur);API.sigs[cl.uid]=sigOf(cl);API.autosync=true;setSync('서버 저장됨 · '+new Date().toLocaleTimeString());}catch(err){setSync('저장 실패: '+err.message,true);}};
+  setSync('충돌 · 자동 저장 중지',true);
+}
+function scheduleSync(){if(!API.autosync)return;clearTimeout(API.timer);setSync('변경됨 · 저장 대기');API.timer=setTimeout(()=>{API.chain=API.chain.then(syncNow).catch(()=>{});},1200);}
+async function syncNow(){
+  if(!API.autosync)return;
+  const dirty=clusters.filter(cl=>!API.excluded.has(cl.uid)&&!readOnly(cl.spec)&&API.sigs[cl.uid]!==sigOf(cl));
+  if(!dirty.length){setSync(API.lastSavedAt?'서버 저장됨 · '+API.lastSavedAt:'서버와 동기화됨');return;}
+  setSync('저장 중… ('+dirty.length+')');
+  let needReload=false,newActive=null;const fails=[];
+  for(const cl of dirty){
+    try{
+      const r=await saveCluster(cl);API.sigs[cl.uid]=sigOf(cl);
+      if(r.imp.cluster_id!==cl.uid||r.imp.customer_id!==cl.spec.customerId||(r.imp.bastion_id&&r.imp.bastion_id!==cl.spec.bastionRef)){needReload=true;if(cl.uid===active)newActive=r.imp.cluster_id;}
+    }catch(e){if(e.status===409&&e.data&&e.data.error==='REVISION_CONFLICT'){showConflict(cl,e);return;}if(e.status===401)return;fails.push(`${cl.spec.cluster}: ${e.message}`);API.sigs[cl.uid]=sigOf(cl);}
+  }
+  API.lastSavedAt=new Date().toLocaleTimeString();
+  if(fails.length)setSync('일부 저장 실패: '+fails.join(' / '),true);else setSync('서버 저장됨 · '+API.lastSavedAt);
+  if(needReload)await reloadWorkspace(newActive||active);
+}
+async function reloadWorkspace(activeId){
+  const ws=await call('GET','/v1/workspace/mockup-v0.8');
+  if(activeId)ws.active=activeId;
+  for(const c of ws.clusters)API.known[c.uid]={revision:c.revision,confirmed:c.confirmed};
+  const ok=v7().loadWorkspace&&v7().loadWorkspace(ws);
+  if(ok){API.excluded.clear();rememberAll();API.autosync=true;setSync('서버 작업공간 로드됨 · 고객 '+ws.customers.length+' · 클러스터 '+ws.clusters.length);}
+  else{API.autosync=true;setSync('서버에 고객 없음 · 신규 고객을 등록하면 서버에 저장됩니다');}
+  refreshServerCustomers();
+  return ws;
+}
+/* ---------------------------------------------------------------- login + migration */
+function overlay(html){let o=el('v9-overlay');if(!o){o=document.createElement('div');o.id='v9-overlay';o.className='v9-overlay';document.body.appendChild(o);}o.innerHTML=`<div class="v9-dialog" role="dialog" aria-modal="true">${html}</div>`;return o;}
+function closeOverlay(){const o=el('v9-overlay');if(o)o.remove();}
+function showLogin(msg){
+  overlay(`<div class="kicker">PLAYCE KUBE INSTALLER · LOCAL API</div><h2>로그인</h2><p class="small">비밀번호 파일 기반 계정으로 로그인합니다. 계정은 운영자가 <code>superbuildtiger user add</code>로 생성합니다.</p>
+   <form id="v9-login-form" autocomplete="on"><div class="field"><label for="v9-login-user">사용자 이름</label><input id="v9-login-user" name="username" autocomplete="username" required></div>
+   <div class="field"><label for="v9-login-pass">비밀번호</label><input id="v9-login-pass" name="password" type="password" autocomplete="current-password" required></div>
+   <button type="submit" class="btn primary" id="v9-login-submit">로그인</button><div class="v9-err" id="v9-login-error">${h(msg||'')}</div></form>
+   <p class="small">로그인 없이 보려면 HTML 파일을 직접 열면 정적 목업(시뮬레이션) 모드로 동작합니다.</p>`);
+  el('v9-login-user').focus();
+  el('v9-login-form').onsubmit=async ev=>{ev.preventDefault();const btn=el('v9-login-submit');btn.disabled=true;
+    try{const r=await call('POST','/v1/auth/login',{username:el('v9-login-user').value.trim(),password:el('v9-login-pass').value});
+      el('v9-login-pass').value='';API.session=r;await afterLogin();}
+    catch(e){const map={INVALID_CREDENTIALS:'사용자 이름 또는 비밀번호가 올바르지 않습니다.',ACCOUNT_LOCKED:'로그인 실패가 반복되어 잠시 잠겼습니다. 나중에 다시 시도하세요.',PASSWORD_EXPIRED:'비밀번호가 만료되었습니다. 운영자에게 superbuildtiger user passwd 실행을 요청하세요.'};
+      el('v9-login-error').textContent=map[e.data&&e.data.error]||('로그인 실패: '+e.message);el('v9-login-pass').value='';btn.disabled=false;}};
+}
+async function afterLogin(){
+  const ws=await call('GET','/v1/workspace/mockup-v0.8');
+  renderUser();
+  call('GET','/v1/catalog/engine-releases/kubespray').then(r=>{API.releases=r;decorateRelease();}).catch(()=>{});
+  const localOnly=clusters.filter(cl=>!isServerId(cl.uid,'CLU'));
+  if(!localOnly.length){closeOverlay();await reloadWorkspace();return;}
+  const custNames=[...new Set(localOnly.map(c=>c.spec.customer))].join(', ');
+  overlay(`<div class="kicker">브라우저 작업 이전</div><h2>서버에 없는 설계 ${localOnly.length}개</h2>
+   <p class="small">이 브라우저(localStorage)에 서버에 저장되지 않은 클러스터 설계가 있습니다. 고객: <b>${h(custNames)}</b>. 서버 작업공간: 고객 ${ws.customers.length}개, 클러스터 ${ws.clusters.length}개.</p>
+   <div class="notice">서버가 원본(source of truth)입니다. 가져오지 않으면 브라우저 사본은 서버 작업공간으로 덮어써집니다. 필요하면 먼저 상단 <b>고객·전체 작업 저장 (.json)</b>으로 백업하세요.</div>
+   <div class="v9-row"><button type="button" class="btn primary" id="v9-migrate-yes">서버로 가져온 뒤 열기</button><button type="button" class="btn" id="v9-migrate-no">가져오지 않고 서버 작업 열기</button></div><div class="v9-err" id="v9-migrate-result"></div>`);
+  el('v9-migrate-yes').onclick=async()=>{el('v9-migrate-yes').disabled=el('v9-migrate-no').disabled=true;const fails=[];let ok=0;
+    for(const cl of localOnly){try{await saveCluster(cl);ok++;}catch(e){fails.push(`${cl.spec.cluster}: ${e.message}`);}}
+    if(fails.length){el('v9-migrate-result').innerHTML=`가져오기 ${ok}/${localOnly.length} · 실패:<br>${fails.map(h).join('<br>')}<br><button type="button" class="btn small" id="v9-migrate-continue">계속</button>`;el('v9-migrate-continue').onclick=async()=>{closeOverlay();await reloadWorkspace();};return;}
+    closeOverlay();await reloadWorkspace();};
+  el('v9-migrate-no').onclick=async()=>{closeOverlay();localOnly.forEach(c=>API.excluded.add(c.uid));const w=await reloadWorkspace();if(!w.customers.length)rememberAll();};
+}
+function renderUser(){
+  const bar=document.querySelector('.v7-workspace-bar');if(!bar)return;
+  let box=el('v9-user-box');if(!box){bar.insertAdjacentHTML('beforeend','<span class="v9-sync" id="v9-user-box"><span id="v9-sync-state">서버 연결</span><span class="tag" id="v9-user"></span><button type="button" class="btn small" id="v9-logout">로그아웃</button></span>');box=el('v9-user-box');
+    el('v9-logout').onclick=async()=>{API.autosync=false;clearTimeout(API.timer);try{await API.chain;await syncNow();}catch(e){}try{await call('POST','/v1/auth/logout',{});}catch(e){}API.known={};showLogin('로그아웃되었습니다.');};}
+  el('v9-user').textContent=API.session?`${API.session.principal} · ${API.session.role}`:'';
+}
+/* ---------------------------------------------------------------- Kubespray release catalog */
+function decorateRelease(){
+  const inp=el('f-kubesprayVersion');if(!inp||!API.releases)return;
+  const pol=API.releases.policy;
+  let dl=el('v9-ks-releases');if(!dl){dl=document.createElement('datalist');dl.id='v9-ks-releases';document.body.appendChild(dl);}
+  dl.innerHTML=API.releases.lines.filter(l=>l.retained).map(l=>`<option value="${h(l.tag)}">${h(l.tag)} · ${h(l.role)} · K8s ${h(l.kubernetes_default)}</option>`).join('');
+  inp.setAttribute('list','v9-ks-releases');inp.placeholder=`비워두면 고정 버전 ${pol.pinned_tag}`;
+  const hint=inp.parentElement.querySelector('.hint');
+  const txt=`고정(기본) ${pol.pinned_tag} = 최신 ${pol.latest_tag} -1 · 보유: ${pol.retained_tags.join(', ')} · 카탈로그 ${API.releases.retrieved_at} · Playce 검증 ${API.releases.playce_verified?'완료':'전'}`;
+  if(hint)hint.textContent=txt;else inp.insertAdjacentHTML('afterend',`<small class="hint">${h(txt)}</small>`);
+}
+/* ---------------------------------------------------------------- builder */
 function renderJob(job){
   const box=el('v9-job');if(!box)return;
-  const blocked=job.state==='BLOCKED';
+  const blocked=job.state==='BLOCKED',er=job.engine_release;
   box.innerHTML=`<div class="v9-row"><span class="v9-state ${blocked?'blocked':''}" id="v9-job-state">${h(job.state)}</span><span class="tag dark">PLAN ONLY · bundle_installable=false</span><span class="small">Job ${h(job.job_id)} · Spec revision ${h(job.spec_revision)}</span></div>
   <div class="v9-grid">
    <div><b>출력 유형</b></div><div>Build Plan JSON (설치 가능한 오프라인 번들 아님 · VERIFIED/INSTALLABLE 아님)</div>
+   <div><b>엔진 릴리스</b></div><div id="v9-engine-release">${er?(er.resolved?`${h(er.tag)} (${h(er.role)}) · commit ${h((er.commit||'').slice(0,12))} · 기본 K8s ${h(er.kubernetes_default)}`:`해석 실패: ${h(er.error)}`)+` · 보유 ${h(er.policy.retained_tags.join(', '))}`:'해당 없음'}</div>
    <div><b>Capability</b></div><div>${h(job.capability&&job.capability.status)} · ${h((job.capability&&job.capability.reasons||[]).join('; '))}</div>
    <div><b>스토리지 출처</b></div><div id="v9-storage-source">${h(job.storage_source&&job.storage_source.label)}${job.storage_source&&job.storage_source.path?' · '+h(job.storage_source.path):''}</div>
    <div><b>성능 수치</b></div><div>${h(job.performance_note)}</div>
@@ -1028,22 +1124,26 @@ function renderJob(job){
 async function apiBuild(){
   const cl=cluster();if(!cl.done.has(11))return;
   const log=el('v8-build-log'),now=el('v8-build-now'),top=el('v8-build-top'),runner=el('v8-runner-after-build');
-  now.disabled=top.disabled=true;el('v9-download-plan').disabled=true;el('v9-conflict').innerHTML='';
+  if(readOnly(cl.spec)){setStatus('읽기 전용 권한(viewer)으로는 Build Plan을 생성할 수 없습니다.',true);return;}
+  now.disabled=top.disabled=true;el('v9-download-plan').disabled=true;
   const stages=el('v8-build-stages').querySelectorAll('.v8-stage');stages.forEach(z=>z.classList.remove('done','active'));stages[0]&&stages[0].classList.add('active');
   log.textContent='[API] Installer 생성 요청 → 로컬 Build Plan API (계획 전용)\n';
   try{
-    const r=await saveCluster(cl);
-    log.textContent+=`[API] 고객·클러스터 저장: ${r.imp.customer_id} / ${r.imp.cluster_id} · Bastion ${r.imp.bastion_id||'미지정'}\n[API] DraftRevision rev ${r.draft.revision} 저장 (Step 12 확정=${r.draft.confirmed})\n`;
+    clearTimeout(API.timer);await API.chain;
+    const r=await saveCluster(cl);API.sigs[r.imp.cluster_id]=API.sigs[cl.uid]=sigOf(cl);
+    log.textContent+=`[API] 고객·클러스터 저장: ${r.imp.customer_id} / ${r.imp.cluster_id} · Bastion ${r.imp.bastion_id||'미지정'}\n[API] DraftRevision rev ${r.draft.revision} ${r.draft.unchanged?'(변경 없음·재사용)':'저장'} (Step 12 확정=${r.draft.confirmed})\n`;
     const x=cl.spec;
     const job=await call('POST','/v1/build-plans',{cluster_id:r.imp.cluster_id,spec_revision:r.draft.revision,operation:'install',bundle_mode:x.bundle==='full'?'full':'selected',dry_run:true});
     API.lastJob=job;
     stages[0]&&stages[0].classList.replace('active','done');
     if(job.state!=='BLOCKED'&&stages[1])stages[1].classList.add('active');
-    log.textContent+=`[API] POST /v1/build-plans → ${job.job_id} state=${job.state}\n[API] 설치 전 차단 조건 ${job.install_blockers.length}개 · 자산 수집/무결성 검증/패키징은 수행하지 않음\n[RESULT] bundle_installable=false · REAL_BUNDLE_GENERATED=false\n`;
+    log.textContent+=`[API] POST /v1/build-plans → ${job.job_id} state=${job.state}\n[API] 엔진 릴리스 ${job.engine_release&&job.engine_release.tag||'-'} · 설치 전 차단 조건 ${job.install_blockers.length}개 · 자산 수집/무결성 검증/패키징은 수행하지 않음\n[RESULT] bundle_installable=false · REAL_BUNDLE_GENERATED=false\n`;
     el('v8-builder-status').textContent=job.state==='BLOCKED'?'설계 검증 오류로 계획이 차단되었습니다. 오류를 수정한 뒤 다시 생성하세요.':'Build Plan(계획) 생성 완료. 설치 가능한 패키지가 아닙니다. 계획 JSON을 내려받을 수 있습니다.';
     renderJob(job);setStatus(`연결됨 · 마지막 작업 ${job.job_id} (${job.state})`);
+    if(r.imp.cluster_id!==cl.uid)await reloadWorkspace(r.imp.cluster_id);
   }catch(e){
-    if(!conflictHelp(e,cl))setStatus('Build Plan 요청 실패: '+e.message+(e.data&&e.data.details?' · '+JSON.stringify(e.data.details):''),true);
+    if(e.status===409&&e.data&&e.data.error==='REVISION_CONFLICT')showConflict(cl,e);
+    else setStatus('Build Plan 요청 실패: '+e.message+(e.data&&e.data.details?' · '+JSON.stringify(e.data.details):''),true);
     log.textContent+=`[API ERROR] ${e.message}\n`;
   }finally{now.disabled=top.disabled=!cluster().done.has(11);runner.disabled=false;}
 }
@@ -1055,63 +1155,56 @@ async function downloadPlan(){
     a.href=url;a.download=`playce-build-plan-${API.lastJob.job_id}-PLAN-ONLY.json`;document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),800);
   }catch(e){setStatus('다운로드 실패: '+e.message,true);}
 }
-async function saveCurrent(){
-  const cl=cluster();el('v9-conflict').innerHTML='';
-  try{const r=await saveCluster(cl);setStatus(`저장 완료 · 고객 ${r.imp.customer_id} · 클러스터 ${r.imp.cluster_id} · rev ${r.draft.revision}${r.draft.confirmed?' (Step 12 확정)':' (작성 중)'}`);refreshServerCustomers();}
-  catch(e){if(!conflictHelp(e,cl))setStatus('저장 실패: '+e.message+(e.data&&e.data.details?' · '+JSON.stringify(e.data.details):''),true);}
-}
-async function saveCustomerAll(){
-  const list=(window.PlayceV07&&window.PlayceV07.currentClusters&&window.PlayceV07.currentClusters())||[];
-  const out=el('v9-customer-sync-result');let ok=0;const fails=[];
-  for(const cl of list){try{await saveCluster(cl);ok++;}catch(e){fails.push(`${cl.spec.cluster}: ${e.message}`);}}
-  if(out)out.innerHTML=`서버 저장 ${ok}/${list.length}개 클러스터${fails.length?'<br>'+fails.map(h).join('<br>'):''}`;
-  refreshServerCustomers();
-}
 async function refreshServerCustomers(){
-  const box=el('v9-server-customers');if(!box||!API.on)return;
-  try{const r=await call('GET','/v1/customers');const rows=await Promise.all(r.items.map(c=>call('GET','/v1/customers/'+encodeURIComponent(c.id))));
-    box.innerHTML=rows.length?`<table class="table"><thead><tr><th>서버 고객 ID</th><th>코드 · 이름</th><th>사업 / 현장 / 서비스</th><th>Bastion</th><th>클러스터</th></tr></thead><tbody>${rows.map(c=>`<tr><td><code>${h(c.id)}</code></td><td>${h(c.code)} · ${h(c.name)}</td><td>${c.counts.projects} / ${c.counts.sites} / ${c.counts.services}</td><td>${c.counts.bastions}</td><td>${c.counts.clusters}</td></tr>`).join('')}</tbody></table>`:'<div class="notice">서버에 저장된 고객이 없습니다.</div>';
+  const box=el('v9-server-customers');if(!box||!API.on||!API.session)return;
+  try{const r=await call('GET','/v1/customers');const rows=await Promise.all(r.items.map(c=>call('GET','/v1/customers/'+encodeURIComponent(c.id)).then(d=>({...d,access_role:c.access_role}))));
+    box.innerHTML=rows.length?`<table class="table"><thead><tr><th>서버 고객 ID</th><th>코드 · 이름</th><th>내 권한</th><th>사업 / 현장 / 서비스</th><th>Bastion</th><th>클러스터</th></tr></thead><tbody>${rows.map(c=>`<tr><td><code>${h(c.id)}</code></td><td>${h(c.code)} · ${h(c.name)}</td><td>${h(c.access_role)}</td><td>${c.counts.projects} / ${c.counts.sites} / ${c.counts.services}</td><td>${c.counts.bastions}</td><td>${c.counts.clusters}</td></tr>`).join('')}</tbody></table>`:'<div class="notice">서버에 저장된 고객이 없습니다.</div>';
   }catch(e){box.innerHTML=`<div class="notice">서버 목록 조회 실패: ${h(e.message)}</div>`;}
 }
 function addPanels(){
   const logCard=el('v8-build-log')&&el('v8-build-log').closest('.card');
   if(logCard&&!el('v9-api-panel'))logCard.insertAdjacentHTML('afterend',`<div class="v9-panel" id="v9-api-panel"><div class="between"><h2>로컬 Build Plan API</h2><span class="tag" id="v9-api-mode">확인 중</span></div>
-   <div class="small" id="v9-api-status">로컬 API 연결 확인 중…</div><div id="v9-conflict"></div>
-   <div class="v9-row"><button type="button" class="btn" id="v9-save-draft" disabled>고객·클러스터 설계 서버 저장</button><button type="button" class="btn" id="v9-download-plan" disabled>Build Plan JSON 다운로드 (계획 전용)</button></div>
+   <div class="small" id="v9-api-status">로컬 API 연결 확인 중…</div>
+   <div class="v9-row"><button type="button" class="btn" id="v9-save-draft" disabled>지금 서버에 저장</button><button type="button" class="btn" id="v9-download-plan" disabled>Build Plan JSON 다운로드 (계획 전용)</button></div>
    <div id="v9-job"></div>
    <div class="notice"><b>Build Plan(계획) 전용</b>이미지·OS 패키지·Helm Chart를 수집하거나 체크섬을 검증하지 않으므로 상태는 <code>PLAN_ONLY_NOT_READY_FOR_INSTALL</code> 또는 <code>BLOCKED</code>이며, 설치 가능한 Air-gap 번들로 표시하지 않습니다.</div></div>`);
   const custView=el('view-customers');
-  if(custView&&!el('v9-customer-sync'))custView.insertAdjacentHTML('beforeend',`<div class="card" style="margin-top:14px" id="v9-customer-sync"><div class="between"><h2>서버 저장 (로컬 API)</h2><span class="tag" id="v9-customer-mode">확인 중</span></div>
-   <p class="small">서버가 고객 ID·사업·현장·서비스·클러스터·공용 Bastion을 고유 ID로 보관합니다. 브라우저 ID는 참조용이며, 고객 간 Bastion 참조는 서버에서 항상 거부됩니다.</p>
-   <div class="v9-row"><button type="button" class="btn" id="v9-sync-customer" disabled>선택 고객의 클러스터 설계 전체 저장</button><span class="small" id="v9-customer-sync-result"></span></div><div id="v9-server-customers"></div></div>`);
+  if(custView&&!el('v9-customer-sync'))custView.insertAdjacentHTML('beforeend',`<div class="card" style="margin-top:14px" id="v9-customer-sync"><div class="between"><h2>서버 작업공간 (로컬 API)</h2><span class="tag" id="v9-customer-mode">확인 중</span></div>
+   <p class="small">로그인하면 서버가 원본이 됩니다. 고객 ID·사업·현장·서비스·클러스터·공용 Bastion은 서버 고유 ID로 보관되고, 변경은 자동으로 새 설계 revision에 저장됩니다. 고객 간 Bastion 참조는 서버에서 항상 거부됩니다.</p>
+   <div id="v9-server-customers"></div></div>`);
+  const main=document.querySelector('main.page');
+  if(main&&!el('v9-sync-banner'))main.insertAdjacentHTML('afterbegin','<div class="v9-banner" id="v9-sync-banner" style="display:none"></div>');
 }
 function enableApiMode(info){
   API.on=true;API.info=info;
   el('v9-api-mode').textContent='LOCAL API · PLAN ONLY';el('v9-api-mode').classList.add('dark');
-  const cm=el('v9-customer-mode');if(cm){cm.textContent='연결됨';cm.classList.add('dark');}
-  setStatus(`연결됨 · ${info.service} v${info.version} · ${info.bind} · 실행 모드 ${info.mode} · 라이브 작업 비활성`);
-  el('v9-save-draft').disabled=false;el('v9-save-draft').onclick=saveCurrent;
-  const sc=el('v9-sync-customer');if(sc){sc.disabled=false;sc.onclick=saveCustomerAll;}
+  const cm=el('v9-customer-mode');if(cm){cm.textContent='서버 원본';cm.classList.add('dark');}
+  setStatus(`연결됨 · ${info.service} v${info.version} · ${info.bind} · 로그인 ${info.auth} · 라이브 작업 비활성`);
+  el('v9-save-draft').disabled=false;el('v9-save-draft').onclick=async()=>{clearTimeout(API.timer);API.chain=API.chain.then(syncNow);await API.chain;};
   el('v9-download-plan').onclick=downloadPlan;
   const now=el('v8-build-now'),top=el('v8-build-top');
   now.textContent='Installer 생성 → Build Plan (계획 전용)';top.textContent='Installer 생성 (Build Plan) →';
   now.onclick=apiBuild;
   const tag=el('v8-build-stages')&&el('v8-build-stages').closest('.card').querySelector('.tag.dark');if(tag)tag.textContent='LOCAL API · PLAN ONLY (자산 수집·패키징 미구현)';
-  refreshServerCustomers();
+  for(const ev of ['input','change'])document.addEventListener(ev,()=>scheduleSync(),true);
+  document.addEventListener('click',e=>{if(e.target.closest('#v9-overlay,#v9-sync-banner,#v9-user-box'))return;scheduleSync();},true);
+  const prevRender=renderWizard;renderWizard=function(){prevRender();decorateRelease();};
 }
 function disableApiMode(reason){
   el('v9-api-mode').textContent='정적 목업 모드';
   const cm=el('v9-customer-mode');if(cm)cm.textContent='미연결';
-  setStatus(reason+' · 원래 v0.8 시뮬레이션으로 동작합니다. `PYTHONPATH=src python3 -m superbuildtiger.cli serve` 실행 후 http://127.0.0.1:8765/ 로 열면 API와 연동됩니다.');
+  setStatus(reason+' · 원래 v0.8 시뮬레이션으로 동작합니다. `make serve` 실행 후 http://127.0.0.1:8765/ 로 열면 로그인 후 서버와 연동됩니다.');
 }
 async function initBridge(){
   addPanels();
-  const prevShow=show;show=function(v){prevShow(v);if(v==='builder'&&API.on){el('v8-builder-instruction').textContent=cluster().done.has(11)?'설계 확정 완료. Installer 생성 버튼은 로컬 API에 저장 후 Build Plan(계획 전용)을 생성합니다.':'대화형 설계 12단계를 확정하면 버튼이 활성화됩니다.';}if(v==='customers')refreshServerCustomers();};
+  const prevShow=show;show=function(v){prevShow(v);if(v==='builder'&&API.on){el('v8-builder-instruction').textContent=cluster().done.has(11)?'설계 확정 완료. Installer 생성 버튼은 서버에 저장 후 Build Plan(계획 전용)을 생성합니다.':'대화형 설계 12단계를 확정하면 버튼이 활성화됩니다.';}if(v==='customers')refreshServerCustomers();};
   if(!/^https?:$/.test(location.protocol)){disableApiMode('정적 파일로 열림');return;}
-  try{const info=await call('GET','/healthz');if(info&&info.service==='superbuildtiger-local-api')enableApiMode(info);else disableApiMode('로컬 API 아님');}
-  catch(e){disableApiMode('로컬 API 미연결');}
+  let info=null;try{info=await call('GET','/healthz');}catch(e){}
+  if(!info||info.service!=='superbuildtiger-local-api'){disableApiMode('로컬 API 미연결');return;}
+  enableApiMode(info);
+  try{API.session=await call('GET','/v1/auth/session');await afterLogin();}catch(e){if(e.status!==401)setStatus('세션 확인 실패: '+e.message,true);showLogin('');}
 }
-window.PlayceV09={api:API,saveCluster,apiBuild};
+window.PlayceV09={api:API,saveCluster,apiBuild,syncNow,reloadWorkspace};
 if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',initBridge);else initBridge();
 })();
 </script>

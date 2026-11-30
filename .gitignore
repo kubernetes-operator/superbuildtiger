@@ -20,3 +20,6 @@ customer-data/
 *.tar.gz
 *.tgz
 *.zip
+
+# local runtime data: password file, sessions (never commit)
+var/
