@@ -266,7 +266,7 @@ class TestBuild(BundleCase):
                     "images/infra-images.tar", "kubespray-v2.31.0.tar.gz"):
             self.assertTrue((top / sd / rel).is_file(), rel)
         self.assertTrue((top / "assets/os/ubuntu-24.04/amd64/repo.tar.gz").is_file())
-        self.assertEqual(bj["os_repos"][0]["packages"], ["socat", "conntrack"])  # podman is Bastion-only
+        self.assertEqual(sorted(bj["os_repos"][0]["packages"]), ["conntrack", "socat"])  # podman is Bastion-only
         self.assertEqual(bj["clusters"][0]["os_key"], "ubuntu-24.04")
         self.assertEqual(bj["asset_sets"][0]["images"], ["registry.k8s.io/pause:3.10", "quay.io/cilium/cilium:v1.17.0"])
         off = (top / "clusters/prod-a/inventory/group_vars/all/offline.yml").read_text()
@@ -446,6 +446,7 @@ class TestSiteInputs(BundleCase):
             seen["args"] = args
             return 0
         mod.sh = fake_sh
+        mod.image_exists = lambda ctx, ref: True
         mod.runner(ctx, "prod-a", ["cluster.yml"], "deploy")
         self.assertEqual(seen["mode"], "0o600")
         self.assertEqual(seen["content"], {"ansible_become_password": "s3cret-pw"})

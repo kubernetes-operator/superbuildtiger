@@ -148,3 +148,21 @@
 - 노드 준비(prepare.yml)도 설치 패키지 버전 고정(기본 예, 질문으로 끌 수 있음).
 - 빌드 서버: 번들 옆에 `<archive>.README.md` 저장, `GET /v1/bundles/{id}/readme`(파일이 없으면 manifest로 재생성),
   웹 화면 「설명서 보기/다운로드」와 생성 이력의 「설명서」. 설치 안내는 `/playcecloud/srcdata` 기준.
+
+## Sprint 03d — 실제 자산으로 Air-gap Deploy Node 검증, 이미지 수집 방식 교체
+
+- 실제 v2.31.0 / K8s 1.35.4 자산(3.4GB)으로 번들을 만들고, `docker network --internal`(인터넷 차단) 컨테이너를 Deploy Node로 삼아
+  `install.sh verify → env → repo`를 실제 실행해 발견한 결함:
+  1. **`docker save`(Docker 29, containerd 이미지 저장소)가 레이어 blob을 누락** — 48개 중 4개 이미지(kube-apiserver/controller-manager/
+     scheduler, metrics-server)가 불완전, 단일 이미지 save도 동일. → `imagefetch.py`: Registry HTTP API v2로 직접 수집
+     (익명 bearer 토큰, index→linux/<arch>, blob sha256 검증, blob CDN 리다이렉트에 토큰 미전달, 공유 레이어 1회 저장,
+     **완전한 이름의 RepoTags**). 저장 후 `verify_archive`로 manifest가 참조하는 blob 전부 존재 확인. `builder kubespray --images-only`로
+     기존 세트의 이미지 아카이브만 재수집.
+  2. Docker가 docker.io 이미지를 짧은 이름으로 저장 → podman이 `localhost/nginx`로 적재. → 인스톨러 `local_image()`로 실제 이름 해석
+     (기존 번들 호환) + 새 수집기는 완전한 이름 기록.
+  3. 고정(hold)된 패키지의 상태가 `hold ok installed`라 미설치로 판단 → 판정 수정.
+  4. 최소 설치 OS에서 podman(netavark)의 포트 게시에 필요한 iptables/nftables 부재 → 로컬 저장소에서 자동 설치, OS 저장소에
+     aardvark-dns/netavark/crun/conmon/uidmap/openssh-client 추가.
+  5. CLI `builder os`가 Kubespray system packages를 빠뜨림(웹 빌드는 정상) → 자산 저장소의 모든 세트에서 수집.
+- Kubespray runner로 `prepare.yml`·`cluster.yml` syntax-check, 생성 인벤토리 그룹, offline 변수 해석, **Kubespray가 요청할 파일 URL 10개·
+  이미지 12개가 번들(files_repo/레지스트리 경로)과 모두 일치(누락 0)** 확인.

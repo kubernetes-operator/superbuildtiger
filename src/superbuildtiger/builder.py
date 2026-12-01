@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import Callable
 
 from .assets import ASSET_SCHEMA, OS_REPO_SCHEMA, sha256_file
+from .imagefetch import FetchError, RegistryClient, fetch_to_archive
 from .releases import EngineReleaseCatalog
 
 
@@ -47,7 +48,8 @@ OS_TARGETS = {
 PLAYCE_PACKAGES = {
     "deb": ["chrony", "nfs-common", "lvm2", "jq", "python3", "podman", "conntrack", "ipvsadm", "ipset",
             "iptables", "socat", "ebtables", "curl", "rsync", "tar", "unzip", "openssl", "ca-certificates",
-            "bash-completion", "iputils-ping", "netcat-openbsd", "tcpdump", "sysstat", "nftables", "openssh-client"],
+            "bash-completion", "iputils-ping", "netcat-openbsd", "tcpdump", "sysstat", "nftables", "openssh-client",
+            "aardvark-dns", "netavark", "crun", "conmon", "uidmap"],
     "rpm": ["chrony", "nfs-utils", "lvm2", "jq", "python3", "podman", "conntrack-tools", "ipvsadm", "ipset",
             "iptables", "socat", "ebtables", "curl", "rsync", "tar", "unzip", "openssl", "ca-certificates",
             "bash-completion", "iputils", "nmap-ncat", "tcpdump", "sysstat", "nftables", "container-selinux",
@@ -75,6 +77,27 @@ def kubespray_packages(source_tar: Path) -> list[str]:
                 body = text.split("\npkgs:", 1)[1] if "\npkgs:" in text else ""
                 return sorted(set(re.findall(r"^  ([A-Za-z0-9][A-Za-z0-9.+_-]*):", body, re.M)))
     return []
+
+
+def repo_index_names(repo_dir: Path, fmt: str) -> set[str] | None:
+    """Package names present in a built repository (deb: Packages)."""
+    if fmt == "deb" and (repo_dir / "Packages").exists():
+        return set(re.findall(r"^Package: (\S+)", (repo_dir / "Packages").read_text(errors="replace"), re.M))
+    return None
+
+
+def reindex_os_manifest(dest: Path) -> list[str]:
+    """Fix available_packages of an existing deb OS repo from its own Packages index (repo.tar.gz unchanged)."""
+    mf = dest / "os-repo-manifest.json"
+    m = json.loads(mf.read_text())
+    with tarfile.open(dest / "repo.tar.gz", "r:gz") as tf:
+        member = next((x for x in tf.getmembers() if x.name.endswith("/Packages")), None)
+        text = tf.extractfile(member).read().decode(errors="replace") if member else ""
+    names = set(re.findall(r"^Package: (\S+)", text, re.M))
+    dropped = [p for p in m["available_packages"] if p not in names]
+    m["available_packages"] = [p for p in m["available_packages"] if p in names]
+    mf.write_text(json.dumps(m, indent=2))
+    return dropped
 
 
 class BuildError(RuntimeError):
@@ -128,19 +151,43 @@ class Builder:
                     raise BuildError(f"download failed: {url}: {exc}")
                 time.sleep(2 * attempt)
 
-    def save_images(self, images: list[str], out: Path, arch: str):
-        for i, img in enumerate(images, 1):
-            self._check()
-            self.log(f"  pull [{i}/{len(images)}] {img}")
-            self.run("pull", "--platform", f"linux/{arch}", img, capture=True)
-        args = ["save", "-o", str(out)]
-        if self.rt == "podman":
-            args.insert(1, "-m")
-        self.run(*args, *images)
+    def save_images(self, images: list[str], out: Path, arch: str, gzip_level: int | None = None) -> list[dict]:
+        """Registry → docker-archive directly (no `docker save`: Docker 29/containerd drops layer blobs and
+        writes short names). Every blob is sha256-verified; RepoTags are fully qualified."""
+        cache = self.assets_dir / ".blobcache"
+        client = RegistryClient(log=self.log, check=self._check)
+        try:
+            return fetch_to_archive(images, out, arch, cache, client=client, log=self.log, gzip_level=gzip_level)
+        except FetchError as exc:
+            raise BuildError(str(exc))
 
     # ------------------------------------------------------------- kubespray set
+    def refetch_images(self, dest: Path) -> Path:
+        """Re-create the three image archives of an existing asset set from the registries (keeps engine source
+        and offline files). Used to repair sets saved with `docker save` on Docker 29."""
+        mf = dest / "asset-manifest.json"
+        m = json.loads(mf.read_text())
+        arch = m["arch"]
+        self.log(f"[images] {m['release']} / K8s {m['kubernetes_version']} / {arch}: {len(m['images'])} cluster images")
+        digests = self.save_images([m["runner_image"]], dest / "images/kubespray-runner.tar", arch)
+        digests += self.save_images(m["images"], dest / "images/container-images.tar.gz", arch, gzip_level=1)
+        infra = m.get("infra_images") or {"registry": REGISTRY_IMAGE, "nginx": NGINX_IMAGE}
+        digests += self.save_images([infra["registry"], infra["nginx"]], dest / "images/infra-images.tar", arch)
+        for f in m["files"]:
+            if f["kind"] in ("runner-image", "cluster-images", "infra-images"):
+                f["size"], f["sha256"] = (dest / f["path"]).stat().st_size, sha256_file(dest / f["path"])
+        m["image_digests"] = digests
+        m["images_refetched_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        tmp = mf.with_suffix(".tmp")
+        tmp.write_text(json.dumps(m, indent=2))
+        os.replace(tmp, mf)
+        (dest / ".verified.json").unlink(missing_ok=True)
+        shutil.rmtree(self.assets_dir / ".blobcache", ignore_errors=True)
+        self.log(f"done: images re-fetched in {dest}")
+        return dest
+
     def fetch_kubespray(self, release: str, arch: str = "amd64", kube_version: str | None = None,
-                        force: bool = False) -> Path:
+                        force: bool = False, images_only: bool = False) -> Path:
         res = self.catalog.resolve(release)
         if not res.ok:
             raise BuildError(res.error)
@@ -148,6 +195,10 @@ class Builder:
         tag, commit = line["tag"], line["commit"]
         kube = (kube_version or line["kubernetes_default"]).lstrip("v")
         dest = self.assets_dir / "kubespray" / tag / arch / f"k8s-{kube}"
+        if images_only:
+            if not (dest / "asset-manifest.json").exists():
+                raise BuildError(f"images-only: no asset set at {dest}")
+            return self.refetch_images(dest)
         if (dest / "asset-manifest.json").exists() and not force:
             self.log(f"asset set exists: {dest} (use force to rebuild)")
             return dest
@@ -168,8 +219,8 @@ class Builder:
 
             self.log("[2/6] Kubespray runner image")
             runner = f"quay.io/kubespray/kubespray:{tag}"
-            self.run("pull", "--platform", f"linux/{arch}", runner)
-            self.run("save", "-o", str(dest / "images/kubespray-runner.tar"), runner)
+            self.run("pull", "--platform", f"linux/{arch}", runner)       # executed below for generate_list.sh
+            digests = self.save_images([runner], dest / "images/kubespray-runner.tar", arch)
 
             self.log("[3/6] files.list / images.list (contrib/offline/generate_list.sh)")
             kv = ("v" + kube) if tag < "v2.28" else kube
@@ -195,11 +246,8 @@ class Builder:
                 tf.add(root, arcname="offline-files")
 
             self.log("[5/6] cluster images → container-images.tar.gz")
-            raw = work / "container-images.tar"
-            self.save_images(images, raw, arch)
-            with open(raw, "rb") as fi, __import__("gzip").open(dest / "images/container-images.tar.gz", "wb", compresslevel=6) as fo:
-                shutil.copyfileobj(fi, fo, 1 << 20)
-            self.save_images([REGISTRY_IMAGE, NGINX_IMAGE], dest / "images/infra-images.tar", arch)
+            digests += self.save_images(images, dest / "images/container-images.tar.gz", arch, gzip_level=1)
+            digests += self.save_images([REGISTRY_IMAGE, NGINX_IMAGE], dest / "images/infra-images.tar", arch)
 
             self.log("[6/6] asset-manifest.json")
             kinds = [(src.name, "engine-source"), ("images/kubespray-runner.tar", "runner-image"),
@@ -211,10 +259,12 @@ class Builder:
                 "infra_images": {"registry": REGISTRY_IMAGE, "nginx": NGINX_IMAGE},
                 "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"), "fetched_by": "superbuildtiger builder",
                 "files": [{"path": p, "kind": k, "size": (dest / p).stat().st_size, "sha256": sha256_file(dest / p)} for p, k in kinds],
-                "images": images, "offline_files": files,
+                "images": images, "offline_files": files, "image_digests": digests,
                 "kubespray_packages": kubespray_packages(src),
             }
             (dest / "asset-manifest.json").write_text(json.dumps(manifest, indent=2))
+            (dest / ".verified.json").unlink(missing_ok=True)
+            shutil.rmtree(self.assets_dir / ".blobcache", ignore_errors=True)
             self.log(f"done: {dest} ({sum(f['size'] for f in manifest['files']) / 1024 ** 3:.2f} GiB)")
             return dest
         except BaseException:
@@ -234,6 +284,10 @@ class Builder:
             self.log(f"OS repo exists: {dest} (use force to rebuild)")
             return dest
         dest.mkdir(parents=True, exist_ok=True)
+        if kubespray_pkgs is None:   # standalone `builder os`: cover every Kubespray asset set in the store
+            kubespray_pkgs = sorted({p for mf in self.assets_dir.glob("kubespray/*/*/*/asset-manifest.json")
+                                     for p in json.loads(mf.read_text()).get("kubespray_packages") or []})
+            self.log(f"  Kubespray system packages from asset store: {len(kubespray_pkgs)}")
         wanted = sorted(set(PLAYCE_PACKAGES[fmt]) | set(kubespray_pkgs or []) | set(extra_packages or []))
         work = Path(tempfile.mkdtemp(prefix="sbt-os-"))
         (work / "repo").mkdir()
@@ -257,7 +311,8 @@ dnf config-manager --set-enabled powertools >/dev/null 2>&1 || dnf config-manage
 avail=""; for p in $(cat /w/want.txt); do dnf -q info "$p" >/dev/null 2>&1 && avail="$avail $p" || echo "skip (not in repo): $p"; done
 echo "$avail" | tr ' ' '\n' | sed '/^$/d' > /w/available.txt
 dnf -y -q download --resolve --alldeps --destdir /w/repo $avail >/dev/null
-createrepo_c -q /w/repo
+createrepo_c -q --general-compress-type=gz /w/repo
+rpm -qp --qf '%{NAME}\n' /w/repo/*.rpm 2>/dev/null | sort -u > /w/indexed.txt
 ls /w/repo/*.rpm | wc -l > /w/count.txt
 """
         try:
@@ -268,7 +323,11 @@ ls /w/repo/*.rpm | wc -l > /w/count.txt
             count = int((work / "count.txt").read_text().strip() or 0)
             if count == 0:
                 raise BuildError("no packages downloaded")
-            available = [l for l in (work / "available.txt").read_text().splitlines() if l]
+            # "available" = requested names that really are in the built repository index (apt-cache/dnf info also
+            # answer for virtual/obsolete names such as aufs-tools, which then fail at install time)
+            indexed = repo_index_names(work / "repo", fmt) if fmt == "deb" else \
+                set((work / "indexed.txt").read_text().split()) if (work / "indexed.txt").exists() else None
+            available = [l for l in (work / "available.txt").read_text().splitlines() if l and (indexed is None or l in indexed)]
             with tarfile.open(dest / "repo.tar.gz", "w:gz") as tf:
                 tf.add(work / "repo", arcname=f"os/{os_key}")
             manifest = {

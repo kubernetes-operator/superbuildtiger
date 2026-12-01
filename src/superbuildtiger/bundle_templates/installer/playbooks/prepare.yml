@@ -115,7 +115,14 @@
     # ------------------------------------------------------------ tuning
     - name: Disable swap now
       ansible.builtin.command: swapoff -a
+      register: playce_swapoff
       changed_when: false
+      failed_when: false
+
+    - name: Swap still active (warning — kubelet requires swap off; Kubespray re-checks)
+      ansible.builtin.debug:
+        msg: "swapoff -a rc={{ playce_swapoff.rc }} {{ playce_swapoff.stderr | default('') }} — 노드에서 swap 상태를 확인하세요 (cat /proc/swaps)"
+      when: playce_swapoff.rc != 0
 
     - name: Disable swap in fstab
       ansible.builtin.replace:

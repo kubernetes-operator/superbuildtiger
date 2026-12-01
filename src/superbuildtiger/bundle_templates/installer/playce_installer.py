@@ -645,7 +645,7 @@ def local_repo(ctx):
 
 def pkg_installed(fmt, name):
     if fmt == "deb":
-        return "install ok installed" in quiet_out(["dpkg-query", "-W", "-f=${Status}", name])
+        return quiet_out(["dpkg-query", "-W", "-f=${Status}", name]).endswith("ok installed")   # "hold ok installed" too
     return subprocess.call(["rpm", "-q", name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) == 0
 
 
@@ -778,6 +778,8 @@ def detect_runtime(ctx, bootstrap=True):
                 return ctx.rt
     if shutil.which("podman"):
         ctx.rt = "podman"
+        if bootstrap:
+            podman_network_deps(ctx)
         return ctx.rt
     if not bootstrap or BUNDLE["mode"] != "airgap":
         raise Abort("podman 또는 docker가 필요합니다")
@@ -788,9 +790,28 @@ def detect_runtime(ctx, bootstrap=True):
     warn("컨테이너 런타임이 없어 로컬 저장소에서 podman을 설치합니다 (%s, 버전 고정)" % repo["key"])
     if not yes("podman을 설치할까요?", True):
         raise Abort("컨테이너 런타임이 필요합니다")
-    local_install(ctx, repo, ["podman"])
+    avail = set(repo.get("available") or [])
+    local_install(ctx, repo, ["podman"] + [p for p in PODMAN_EXTRAS if p in avail and p != "podman"])
     ctx.rt = "podman"
+    podman_network_deps(ctx)
     return "podman"
+
+
+# podman's netavark needs iptables (or nft) for published ports; minimal installs may lack it
+PODMAN_EXTRAS = ("iptables", "nftables", "aardvark-dns", "conntrack")
+
+
+def podman_network_deps(ctx):
+    if shutil.which("iptables") or shutil.which("nft"):
+        return
+    repo = local_repo(ctx)
+    avail = set((repo or {}).get("available") or [])
+    want = [p for p in ("iptables", "nftables") if p in avail]
+    if repo and want:
+        warn("podman 포트 게시에 필요한 iptables/nftables가 없어 로컬 저장소에서 설치합니다")
+        local_install(ctx, repo, want)
+    else:
+        warn("iptables/nft 명령이 없습니다 — podman 포트 게시가 실패할 수 있습니다 (iptables 설치 필요)")
 
 
 def rt(ctx, args, **kw):
@@ -800,6 +821,33 @@ def rt(ctx, args, **kw):
 def running(ctx, name):
     out = sh([ctx.rt, "ps", "--format", "{{.Names}}"], capture=True, check=False)
     return name in out.split()
+
+
+def image_exists(ctx, ref):
+    cmd = [ctx.rt, "image", "exists", ref] if ctx.rt == "podman" else [ctx.rt, "image", "inspect", ref]
+    try:
+        return subprocess.call(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) == 0
+    except OSError:
+        return False
+
+
+def local_image(ctx, img):
+    """Local name of a loaded image. Archives saved by Docker carry short names for docker.io images
+    (nginx:1.27-alpine) which podman stores as localhost/nginx:1.27-alpine."""
+    short = img
+    for pre in ("docker.io/library/", "index.docker.io/library/", "docker.io/", "index.docker.io/"):
+        if img.startswith(pre):
+            short = img[len(pre):]
+            break
+    cands = [img, short, "localhost/" + short]
+    if "/" not in short:
+        cands.append("docker.io/library/" + short)
+    elif short.split("/", 1)[0].find(".") < 0:
+        cands.append("docker.io/" + short)
+    for c in cands:
+        if image_exists(ctx, c):
+            return c
+    return img
 
 
 def container_port(ctx, name):
@@ -900,7 +948,7 @@ def setup_repository(ctx):
             rt(ctx, ["rm", "-f", old], capture=True, check=False)
         rt(ctx, ["run", "-d", "--name", "playce-repository", "--restart=always", "--security-opt", "label=disable",
                  "-p", "%d:80" % port, "-v", ctx.p.repos + ":/usr/share/nginx/html:ro",
-                 "-v", conf + ":/etc/nginx/conf.d/default.conf:ro", infra["infra_images"]["nginx"]], capture=True)
+                 "-v", conf + ":/etc/nginx/conf.d/default.conf:ro", local_image(ctx, infra["infra_images"]["nginx"])], capture=True)
         ep.update(repo_mode="local", files_base="http://%s:%d" % (ctx.bastion, port), files_port=port)
         ctx.save()
         time.sleep(1)
@@ -943,10 +991,10 @@ def verify_repository(ctx):
 
 
 def load_infra(ctx):
-    if ctx.state.get("infra_loaded"):
+    if ctx.state.get("infra_loaded") == ctx.rt and image_exists(ctx, local_image(ctx, BUNDLE["asset_sets"][0]["infra_images"]["nginx"])):
         return
     rt(ctx, ["load", "-i", bpath(BUNDLE["asset_sets"][0]["files"]["infra-images"])], capture=True)
-    ctx.state["infra_loaded"] = True
+    ctx.state["infra_loaded"] = ctx.rt
     ctx.save()
 
 
@@ -990,7 +1038,8 @@ def setup_registry(ctx):
     rt(ctx, ["rm", "-f", "playce-registry"], capture=True, check=False)
     rt(ctx, ["run", "-d", "--name", "playce-registry", "--restart=always", "--security-opt", "label=disable",
              "-p", "%d:5000" % port, "-v", ctx.p.data_registry + ":/var/lib/registry",
-             "-v", conf + ":/etc/docker/registry/config.yml:ro", BUNDLE["asset_sets"][0]["infra_images"]["registry"]], capture=True)
+             "-v", conf + ":/etc/docker/registry/config.yml:ro", local_image(ctx, BUNDLE["asset_sets"][0]["infra_images"]["registry"])],
+       capture=True)
     ep.update(registry_mode="local", registry="%s:%d" % (ctx.bastion, port), registry_scheme="http",
               registry_project="", push_host="localhost:%d" % port, registry_port=port)
     ctx.save()
@@ -1058,7 +1107,7 @@ def push_images(ctx):
         rt(ctx, ["load", "-i", bpath(s["files"]["cluster-images"])], capture=True)
         for n, img in enumerate(todo, 1):
             dst = "%s/%s" % (dest, strip_registry(img))
-            rt(ctx, ["tag", img, dst], capture=True)
+            rt(ctx, ["tag", local_image(ctx, img), dst], capture=True)
             push = ["push", "--tls-verify=false", dst] if ctx.rt == "podman" else ["push", dst]
             rt(ctx, push, capture=True)
             pushed.add(img)
@@ -1615,9 +1664,10 @@ def runner(ctx, name, playbook_args, log_name, extra_mounts=()):
     img = c["runner_image"]
     if BUNDLE["mode"] == "airgap":
         loaded = ctx.state.setdefault("runner_loaded", [])
-        if img not in loaded:
+        if img not in loaded or not image_exists(ctx, local_image(ctx, img)):
             rt(ctx, ["load", "-i", bpath(s["files"]["runner-image"])], capture=True)
-            loaded.append(img)
+            if img not in loaded:
+                loaded.append(img)
             ctx.save()
     else:
         rt(ctx, ["pull", img])
@@ -1646,7 +1696,7 @@ def runner(ctx, name, playbook_args, log_name, extra_mounts=()):
         args += ["-v", m]
     if sys.stdin.isatty():
         args.append("-t")
-    args += [img, "ansible-playbook", "-i", "inventory/%s/hosts.yaml" % name, "--private-key", "/root/.ssh/id_rsa",
+    args += [local_image(ctx, img), "ansible-playbook", "-i", "inventory/%s/hosts.yaml" % name, "--private-key", "/root/.ssh/id_rsa",
              "--become"] + list(playbook_args)
     try:
         sh(args, log=ctx.logfile(name + "-" + log_name))
@@ -1656,6 +1706,36 @@ def runner(ctx, name, playbook_args, log_name, extra_mounts=()):
 
 
 # --------------------------------------------------------------------------- 3c. prepare
+def repo_index(path, fmt):
+    """Package names actually present in a local repository (deb Packages / rpm repodata primary)."""
+    try:
+        if fmt == "deb":
+            return set(re.findall(r"^Package: (\S+)", open(os.path.join(path, "Packages"), errors="replace").read(), re.M))
+        import gzip
+        repomd = open(os.path.join(path, "repodata", "repomd.xml")).read()
+        m = re.search(r'<data type="primary">.*?<location href="([^"]+)"', repomd, re.S)
+        if not m or not m.group(1).endswith(".gz"):
+            return None
+        with gzip.open(os.path.join(path, m.group(1))) as f:
+            return set(re.findall(r"<name>([^<]+)</name>", f.read().decode(errors="replace")))
+    except (IOError, OSError):
+        return None
+
+
+def indexed_packages(ctx, repo):
+    """Node packages that exist in the bundle's OS repository (names missing from the index would fail apt/dnf)."""
+    path = extract_os_repo(ctx, repo)
+    names = repo_index(path, repo["format"])
+    pk = list(repo.get("packages") or [])
+    if names is None:
+        return pk
+    missing = [p for p in pk if p not in names]
+    if missing:
+        warn("로컬 저장소에 없는 패키지는 건너뜁니다: " + " ".join(missing))
+    return [p for p in pk if p in names]
+
+
+
 def cmd_prepare(ctx, name):
     c, st = cluster_def(name), ctx.state["clusters"][name]
     require_settings(ctx, name)
@@ -1667,7 +1747,7 @@ def cmd_prepare(ctx, name):
         "playce_mode": BUNDLE["mode"],
         "playce_repo_url": "%s/os/%s" % (ctx.files_base(), c.get("os_key")) if repo else "",
         "playce_repo_format": repo["format"] if repo else "",
-        "playce_packages": repo["packages"] if repo else [],
+        "playce_packages": indexed_packages(ctx, repo) if repo else [],
         "playce_set_hostname": True, "playce_manage_hosts": True, "playce_disable_firewall": True,
         "playce_selinux_permissive": True, "playce_ntp_servers": [], "playce_pin_packages": True,
     }

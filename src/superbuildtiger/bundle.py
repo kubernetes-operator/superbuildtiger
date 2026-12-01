@@ -26,7 +26,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from .assets import AssetSet, AssetStore, norm_kube
-from .builder import OS_TARGETS, os_key_for
+from .builder import OS_TARGETS, PLAYCE_PACKAGES, os_key_for
+
+# Deploy Node (Bastion) runtime packages that nodes do not need from the Playce list (Kubespray brings containerd).
+BASTION_ONLY_PACKAGES = {"podman", "aardvark-dns", "netavark", "crun", "conmon", "uidmap"}
 
 BUNDLE_SCHEMA = "playce.superbuildtiger.installer-bundle/v1"
 TEMPLATES = Path(__file__).resolve().parent / "bundle_templates"
@@ -563,7 +566,10 @@ def build_bundle(*, bundle_id: str, items: list[ClusterInput], mode: str, bastio
         if rel not in assets:
             f = repo.file_of("os-repo")
             assets[rel] = (repo.root / f["path"], f)
-            pk = [p for p in repo.manifest.get("available_packages", []) if p != "podman"]
+            # Nodes get Playce's base packages only (tuning/storage clients). Kubespray installs its own
+            # per-OS system packages; installing all of its candidates at once conflicts (chrony vs ntp/ntpsec).
+            avail = set(repo.manifest.get("available_packages", []))
+            pk = [p for p in PLAYCE_PACKAGES.get(repo.manifest["format"], []) if p in avail and p not in BASTION_ONLY_PACKAGES]
             os_repos[key] = {"key": key, "arch": arch, "format": repo.manifest["format"], "family": repo.manifest.get("family"),
                              "path": rel, "packages": pk, "available": sorted(repo.manifest.get("available_packages", []))}
 

@@ -72,6 +72,8 @@ def main(argv=None):
     bd.add_argument("--os", action="append", default=[], help="OS repo key (repeatable): ubuntu-22.04, ubuntu-24.04, el8, el9")
     bd.add_argument("--assets-dir", default="var/assets")
     bd.add_argument("--force", action="store_true")
+    bd.add_argument("--images-only", action="store_true",
+                    help="kubespray: re-fetch only the image archives of an existing asset set (registry → archive)")
     a = sub.add_parser("assets", help="List / verify offline asset sets (read-only; never downloads)")
     a.add_argument("action", choices=["list"])
     a.add_argument("--assets-dir", default="var/assets")
@@ -108,7 +110,7 @@ def main(argv=None):
                 for k in args.os or ["ubuntu-24.04"]:
                     b.fetch_os_repo(k, args.arch, force=args.force)
             elif args.action == "kubespray":
-                b.fetch_kubespray(args.release, args.arch, args.kube_version, args.force)
+                b.fetch_kubespray(args.release, args.arch, args.kube_version, args.force, images_only=args.images_only)
             else:
                 print(json.dumps(b.build(args.release, args.arch, args.kube_version, args.os, args.force), indent=2))
         except BuildError as exc:
