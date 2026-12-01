@@ -284,6 +284,30 @@ class TestBuild(BundleCase):
         self.assertNotEqual(res.returncode, 0)
         self.assertIn("체크섬 불일치", res.stdout)
 
+    def test_cilium_chart_is_bundled_for_offline_install(self):
+        d = make_asset_set(self.assets_root)
+        make_os_repo(self.assets_root)
+        with tarfile.open(d / "helm-charts.tar.gz", "w:gz") as tf:
+            b = b"chart"
+            ti = tarfile.TarInfo("cilium-1.19.3.tgz")
+            ti.size = len(b)
+            tf.addfile(ti, io.BytesIO(b))
+        m = json.loads((d / "asset-manifest.json").read_text())
+        m["charts"] = [{"name": "cilium", "version": "1.19.3", "file": "cilium-1.19.3.tgz"}]
+        m["files"].append({"path": "helm-charts.tar.gz", "kind": "helm-charts", "size": (d / "helm-charts.tar.gz").stat().st_size,
+                           "sha256": hashlib.sha256((d / "helm-charts.tar.gz").read_bytes()).hexdigest()})
+        (d / "asset-manifest.json").write_text(json.dumps(m))
+        _, cl = self.cluster()                       # design CNI = cilium
+        b = self.s.create_bundle(ALICE, {"cluster_id": cl["id"], "accept_unverified_release": True})
+        top, bj = self.extract_bundle(b)
+        self.assertEqual(bj["asset_sets"][0]["charts"][0]["file"], "cilium-1.19.3.tgz")
+        self.assertTrue((top / bj["asset_sets"][0]["files"]["helm-charts"]).is_file())
+        y = (top / "clusters/prod-a/inventory/group_vars/k8s_cluster/playce-airgap.yml").read_text()
+        self.assertIn('cilium_install_extra_flags: "--chart-directory /opt/playce/charts/cilium-1.19.3/cilium"', y)
+        self.assertIn("useDigest: false", y)
+        self.assertIn('override: "{{ cilium_operator_image_repo }}:{{ cilium_operator_image_tag }}"', y)
+        self.assertIn("playce_charts", (top / "installer/playbooks/prepare.yml").read_text())
+
     def test_multi_cluster_bundle_and_bundle_level_checks(self):
         make_asset_set(self.assets_root)
         make_os_repo(self.assets_root)

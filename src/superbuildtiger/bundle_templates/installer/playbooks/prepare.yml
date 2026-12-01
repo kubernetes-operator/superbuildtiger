@@ -88,6 +88,21 @@
         enablerepo: "{{ 'playce' if playce_mode == 'airgap' else omit }}"
       when: ansible_os_family == 'RedHat' and playce_packages | length > 0
 
+    # ------------------------------------------------------------ Helm charts Kubespray would fetch online
+    - name: Air-gap Helm chart directories (control planes)
+      ansible.builtin.file: {path: "{{ item.dir }}", state: directory, mode: "0755"}
+      loop: "{{ playce_charts | default([]) }}"
+      when: inventory_hostname in groups['kube_control_plane']
+
+    - name: Air-gap Helm charts from the Deploy Node repository (e.g. Cilium for cilium-cli --chart-directory)
+      ansible.builtin.unarchive:
+        src: "{{ item.url }}"
+        dest: "{{ item.dir }}"
+        remote_src: true
+        creates: "{{ item.dir }}/{{ item.name }}/Chart.yaml"
+      loop: "{{ playce_charts | default([]) }}"
+      when: inventory_hostname in groups['kube_control_plane']
+
     # ------------------------------------------------------------ fixed versions (no upgrades of what we installed)
     - name: Debian | pin installed package versions (apt-mark hold)
       ansible.builtin.command: "apt-mark hold {{ playce_packages | join(' ') }}"

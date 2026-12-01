@@ -863,6 +863,10 @@ def extract_assets(ctx):
             print("  설치 파일 압축 해제 → %s  (%s)" % (ctx.p.repo_k8s, s["dir"]))
             safe_extract(bpath(s["files"]["offline-files"]), ctx.p.repo_k8s, strip="offline-files")
             open(marker, "w").write("ok")
+    for s in BUNDLE["asset_sets"]:
+        if s["files"].get("helm-charts"):
+            safe_extract(bpath(s["files"]["helm-charts"]), ctx.p.repo_helm)
+            ok("Helm chart: %s → %s" % (", ".join(c["file"] for c in s.get("charts") or []), ctx.p.repo_helm))
     for r in BUNDLE["os_repos"]:
         extract_os_repo(ctx, r)
         ok("OS 패키지 저장소: %s (%s)" % (os.path.join(ctx.p.repo_os, r["key"]), r["format"]))
@@ -1750,6 +1754,10 @@ def cmd_prepare(ctx, name):
         "playce_packages": indexed_packages(ctx, repo) if repo else [],
         "playce_set_hostname": True, "playce_manage_hosts": True, "playce_disable_firewall": True,
         "playce_selinux_permissive": True, "playce_ntp_servers": [], "playce_pin_packages": True,
+        # charts Kubespray would fetch online (cilium-cli --chart-directory), unpacked on control planes
+        "playce_charts": [{"url": "%s/helm-chart/%s" % (ctx.files_base(), ch["file"]), "name": ch["name"],
+                           "dir": "/opt/playce/charts/%s-%s" % (ch["name"], ch["version"])}
+                          for ch in ((asset_set(c) or {}).get("charts") or [])] if BUNDLE["mode"] == "airgap" else [],
     }
     print("  기본 작업: OS 저장소를 Bastion으로 전환(기존 설정은 /etc/playce-backup 에 보관), 필수 패키지 설치,")
     print("            swap 해제, 커널 모듈(overlay, br_netfilter, ip_vs…), sysctl·limits 튜닝")

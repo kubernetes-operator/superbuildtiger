@@ -166,3 +166,16 @@
   5. CLI `builder os`가 Kubespray system packages를 빠뜨림(웹 빌드는 정상) → 자산 저장소의 모든 세트에서 수집.
 - Kubespray runner로 `prepare.yml`·`cluster.yml` syntax-check, 생성 인벤토리 그룹, offline 변수 해석, **Kubespray가 요청할 파일 URL 10개·
   이미지 12개가 번들(files_repo/레지스트리 경로)과 모두 일치(누락 0)** 확인.
+- 노드 컨테이너(systemd+sshd, 비밀번호 sudo) 2대로 `check → prepare → deploy`까지 실제 실행:
+  노드 비밀번호로 키 등록·sudo 비밀번호·사전 테스트 통과, prepare(저장소 전환·기본 패키지·버전 고정·튜닝) 통과,
+  **Kubespray cluster.yml failed=0 (14분), kubeconfig context 'prod' 병합, kubectl로 노드 2대 확인**.
+  추가로 발견·수정한 Air-gap 결함:
+  6. 노드에 Kubespray 후보 패키지 전체를 설치하면 chrony/ntp/ntpsec 충돌 + 색인에 없는 이름(aufs-tools 등) → 노드는 Playce 기본
+     패키지만, 로컬 저장소 색인으로 필터.
+  7. cilium-cli가 Helm chart를 helm.cilium.io에서 받음 → 빌더가 릴리스의 cilium_version chart를 `helm-charts` 자산으로 수집,
+     Deploy Node `data/repositories/helm-chart`에서 제공, prepare.yml이 control plane에 풀고 `--chart-directory`로 설치.
+  8. chart가 upstream digest(@sha256)로 이미지를 참조 → 재등록 이미지와 불일치 → `useDigest: false`.
+  9. operator 이미지명이 chart에서 `operator-generic`, Kubespray 수집은 `cilium/operator` → `operator.image.override`.
+- 컨테이너 테스트 환경 한계(실서버에는 해당 없음, 테스트 번들에만 적용): 호스트 swap·커널 config 노출, docker의 /etc/hostname·
+  hosts·resolv.conf bind mount, 중첩 netns의 nf_conntrack_max, Cilium agent의 bpffs/hostbin 마운트. Cilium agent·CoreDNS의 Ready는
+  실제 VM/서버에서 확인 필요.

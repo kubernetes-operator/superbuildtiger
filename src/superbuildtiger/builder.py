@@ -79,6 +79,21 @@ def kubespray_packages(source_tar: Path) -> list[str]:
     return []
 
 
+def kubespray_chart_versions(source_tar: Path) -> dict[str, str]:
+    """Helm charts Kubespray installs from the internet at deploy time (cilium-cli pulls the Cilium chart from
+    helm.cilium.io unless --chart-directory is given). → {"cilium": "1.19.3"}"""
+    with tarfile.open(source_tar, "r:*") as tf:
+        for m in tf:
+            if m.isfile() and m.name.endswith("roles/kubespray_defaults/defaults/main/download.yml"):
+                text = tf.extractfile(m).read().decode()
+                v = re.search(r'^cilium_version:\s*"?v?([0-9][0-9A-Za-z.+-]*)"?\s*$', text, re.M)
+                return {"cilium": v.group(1)} if v else {}
+    return {}
+
+
+CHART_URLS = {"cilium": "https://helm.cilium.io/cilium-{version}.tgz"}
+
+
 def repo_index_names(repo_dir: Path, fmt: str) -> set[str] | None:
     """Package names present in a built repository (deb: Packages)."""
     if fmt == "deb" and (repo_dir / "Packages").exists():
@@ -162,6 +177,43 @@ class Builder:
             raise BuildError(str(exc))
 
     # ------------------------------------------------------------- kubespray set
+    def fetch_charts(self, dest: Path, src: Path | None = None) -> list[dict]:
+        """Download the Helm charts Kubespray would otherwise fetch online → <set>/helm-charts.tar.gz
+        (served by install.sh from /playcecloud/data/repositories/helm-chart)."""
+        src = src or next(dest.glob("kubespray-*.tar.gz"))
+        charts = []
+        work = Path(tempfile.mkdtemp(prefix="sbt-charts-"))
+        try:
+            for name, ver in kubespray_chart_versions(src).items():
+                fn = f"{name}-{ver}.tgz"
+                self.log(f"  chart {name} {ver}")
+                self.download(CHART_URLS[name].format(version=ver), work / fn)
+                with tarfile.open(work / fn, "r:gz") as tf:
+                    if not any(m.name == f"{name}/Chart.yaml" for m in tf):
+                        raise BuildError(f"{fn}: not a Helm chart archive ({name}/Chart.yaml missing)")
+                charts.append({"name": name, "version": ver, "file": fn, "sha256": sha256_file(work / fn)})
+            with tarfile.open(dest / "helm-charts.tar.gz", "w:gz") as tf:
+                for c in charts:
+                    tf.add(work / c["file"], arcname=c["file"])
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+        return charts
+
+    def add_charts(self, dest: Path) -> Path:
+        """Add helm-charts to an existing asset set (sets built before charts were collected)."""
+        mf = dest / "asset-manifest.json"
+        m = json.loads(mf.read_text())
+        m["charts"] = self.fetch_charts(dest)
+        m["files"] = [f for f in m["files"] if f["kind"] != "helm-charts"] + [{
+            "path": "helm-charts.tar.gz", "kind": "helm-charts", "size": (dest / "helm-charts.tar.gz").stat().st_size,
+            "sha256": sha256_file(dest / "helm-charts.tar.gz")}]
+        tmp = mf.with_suffix(".tmp")
+        tmp.write_text(json.dumps(m, indent=2))
+        os.replace(tmp, mf)
+        (dest / ".verified.json").unlink(missing_ok=True)
+        self.log(f"done: charts {', '.join(c['file'] for c in m['charts'])} in {dest}")
+        return dest
+
     def refetch_images(self, dest: Path) -> Path:
         """Re-create the three image archives of an existing asset set from the registries (keeps engine source
         and offline files). Used to repair sets saved with `docker save` on Docker 29."""
@@ -187,7 +239,7 @@ class Builder:
         return dest
 
     def fetch_kubespray(self, release: str, arch: str = "amd64", kube_version: str | None = None,
-                        force: bool = False, images_only: bool = False) -> Path:
+                        force: bool = False, images_only: bool = False, charts_only: bool = False) -> Path:
         res = self.catalog.resolve(release)
         if not res.ok:
             raise BuildError(res.error)
@@ -195,6 +247,10 @@ class Builder:
         tag, commit = line["tag"], line["commit"]
         kube = (kube_version or line["kubernetes_default"]).lstrip("v")
         dest = self.assets_dir / "kubespray" / tag / arch / f"k8s-{kube}"
+        if charts_only:
+            if not (dest / "asset-manifest.json").exists():
+                raise BuildError(f"charts-only: no asset set at {dest}")
+            return self.add_charts(dest)
         if images_only:
             if not (dest / "asset-manifest.json").exists():
                 raise BuildError(f"images-only: no asset set at {dest}")
@@ -249,17 +305,20 @@ class Builder:
             digests += self.save_images(images, dest / "images/container-images.tar.gz", arch, gzip_level=1)
             digests += self.save_images([REGISTRY_IMAGE, NGINX_IMAGE], dest / "images/infra-images.tar", arch)
 
+            self.log("[5b/6] Helm charts used by Kubespray at deploy time")
+            charts = self.fetch_charts(dest, src)
+
             self.log("[6/6] asset-manifest.json")
             kinds = [(src.name, "engine-source"), ("images/kubespray-runner.tar", "runner-image"),
                      ("offline-files.tar.gz", "offline-files"), ("images/container-images.tar.gz", "cluster-images"),
-                     ("images/infra-images.tar", "infra-images")]
+                     ("images/infra-images.tar", "infra-images"), ("helm-charts.tar.gz", "helm-charts")]
             manifest = {
                 "schema": ASSET_SCHEMA, "engine": "kubespray", "release": tag, "commit": commit, "arch": arch,
                 "kubernetes_version": kube, "runner_image": runner,
                 "infra_images": {"registry": REGISTRY_IMAGE, "nginx": NGINX_IMAGE},
                 "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"), "fetched_by": "superbuildtiger builder",
                 "files": [{"path": p, "kind": k, "size": (dest / p).stat().st_size, "sha256": sha256_file(dest / p)} for p, k in kinds],
-                "images": images, "offline_files": files, "image_digests": digests,
+                "images": images, "offline_files": files, "image_digests": digests, "charts": charts,
                 "kubespray_packages": kubespray_packages(src),
             }
             (dest / "asset-manifest.json").write_text(json.dumps(manifest, indent=2))
