@@ -48,6 +48,7 @@ Security model: binds to `127.0.0.1`/`localhost`/`::1` only, because the server 
 | GET | `/v1/clusters/{clusterId}/bundles` | Bundles of the cluster, newest first |
 | GET | `/v1/bundles/{bundleId}` | Bundle record (`state`, `installable`, `filename`, `size`, `sha256`, `server_path`, `warnings`, `nodes`) |
 | GET | `/v1/bundles/{bundleId}/download` | Streams the archive (`.tar` air-gap / `.tar.gz` online), audited |
+| GET | `/v1/bundles/{bundleId}/readme` | Installer manual (`README.md`, same as inside the archive) kept on the build site next to the archive (`<archive>.README.md`); `?download=1` for attachment |
 
 | GET | `/v1/builder` | Builder status: `enabled` only when the server runs with `serve --builder` on an **internet-connected build host**; container runtime; recent jobs |
 | POST | `/v1/builder/jobs` | Admin. `{release, kube_version?, arch, os: [ubuntu-22.04\|ubuntu-24.04\|el8\|el9]}` → `202` job; collects the Kubespray asset set and offline OS repositories into the asset store. `422 BUILDER_DISABLED` when not enabled, `409 BUILDER_BUSY` while another job runs |

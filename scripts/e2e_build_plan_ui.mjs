@@ -95,6 +95,10 @@ step(`build plan: ${state}, Kubespray v2.30.0 (retained), downloaded ${dl.sugges
 
 // 4b. Installable bundle: nodes → readiness → ack → build → download (fixture asset set, nothing executed)
 await page.waitForSelector('#v10-panel');
+assert((await page.locator('#v8-build-top').innerText()).includes('Installer 생성'), 'top CTA label');
+await page.locator('#v8-build-top').click();
+await page.waitForSelector('#v10-ready-state', { timeout: 8000 });
+step('top "Installer 생성" CTA → bundle readiness: ' + await page.locator('#v10-ready-state').innerText());
 await page.selectOption('#v10-mode', 'airgap');
 await page.fill('#v10-ssh', 'playce');
 if (await page.locator('#v10-bastion').isEnabled()) await page.fill('#v10-bastion', '10.0.0.5');
@@ -128,7 +132,24 @@ assert(/^playce-kube-prod-a-BND-[A-Z0-9]+\.tar$/.test(bdl.suggestedFilename()), 
 const bsha = (await import('node:crypto')).createHash('sha256').update(fs.readFileSync(bfile)).digest('hex');
 assert((await page.locator('#v10-done, .v10-done').innerText()).includes(bsha), 'downloaded sha256 matches UI');
 assert(await page.locator('#v10-history tbody tr').count() >= 1, 'history row');
-step(`bundle: OS_REPO blocker + builder offer shown; after asset build READY air-gap ${bdl.suggestedFilename()} (sha256 ${bsha.slice(0, 12)}…) downloaded`);
+assert((await page.locator('#v10-howto').innerText()).includes('/playcecloud/srcdata'), 'howto uses /playcecloud');
+await page.click('#v10-readme-btn');
+await page.waitForFunction(() => (document.getElementById('v10-readme-text')?.textContent || '').includes('/playcecloud/kubespray'), null, { timeout: 8000 });
+await page.click('#v10-readme-close');
+step(`bundle (manual kept on build site, /playcecloud guide): OS_REPO blocker + builder offer shown; after asset build READY air-gap ${bdl.suggestedFilename()} (sha256 ${bsha.slice(0, 12)}…) downloaded`);
+// 4c. Site inputs: clear names/IPs/SSH user → still READY with a SITE_INPUT warning, bundle builds
+await page.click('#v10-siteall');
+assert((await page.locator('#v10-site-note').innerText()).includes('현재 현장 입력 항목'), 'site-input counter');
+await page.click('#v10-check');
+await page.waitForFunction(() => document.querySelector('#v10-readiness li[data-code="SITE_INPUT"]'), null, { timeout: 10000 });
+assert((await page.locator('#v10-ready-state').innerText()).startsWith('READY'), 'site-input bundle still READY');
+const siteMsg = await page.locator('#v10-readiness li[data-code="SITE_INPUT"]').innerText();
+assert(siteMsg.includes('SSH 사용자') && siteMsg.includes('IP'), 'site input warning: ' + siteMsg);
+await page.check('#v10-ack');
+await page.click('#v10-build');
+await page.waitForFunction(() => (document.getElementById('v10-bundle-state')?.textContent || '').includes('READY') &&
+  document.querySelectorAll('#v10-history tbody tr').length >= 2, null, { timeout: 30000 });
+step('site inputs: names/IPs/SSH user left blank → READY (SITE_INPUT warning) and bundle built');
 process.env.E2E_BUNDLE_FILE = bfile;
 fs.writeFileSync(`${outDir}/bundle-path.txt`, bfile);
 

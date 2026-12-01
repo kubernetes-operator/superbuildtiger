@@ -88,6 +88,30 @@
         enablerepo: "{{ 'playce' if playce_mode == 'airgap' else omit }}"
       when: ansible_os_family == 'RedHat' and playce_packages | length > 0
 
+    # ------------------------------------------------------------ fixed versions (no upgrades of what we installed)
+    - name: Debian | pin installed package versions (apt-mark hold)
+      ansible.builtin.command: "apt-mark hold {{ playce_packages | join(' ') }}"
+      when: ansible_os_family == 'Debian' and (playce_pin_packages | default(true) | bool) and playce_packages | length > 0
+      changed_when: false
+      failed_when: false
+
+    - name: RedHat | pin installed package versions (dnf versionlock, else dnf.conf exclude)
+      ansible.builtin.shell: |
+        pkgs="{{ playce_packages | join(' ') }}"
+        if dnf versionlock list >/dev/null 2>&1; then
+          dnf versionlock add $pkgs
+        else
+          [ -f {{ playce_backup_dir }}/dnf.conf.orig ] || cp /etc/dnf/dnf.conf {{ playce_backup_dir }}/dnf.conf.orig
+          cur=$(sed -n 's/^exclude=//p' /etc/dnf/dnf.conf)
+          new=$(echo $cur $pkgs | tr ' ,' '\n\n' | sed '/^$/d' | sort -u | tr '\n' ' ')
+          if grep -q '^exclude=' /etc/dnf/dnf.conf; then sed -i "s|^exclude=.*|exclude=${new% }|" /etc/dnf/dnf.conf
+          else sed -i "/^\[main\]/a exclude=${new% }" /etc/dnf/dnf.conf; fi
+        fi
+      args: {executable: /bin/bash}
+      when: ansible_os_family == 'RedHat' and (playce_pin_packages | default(true) | bool) and playce_packages | length > 0
+      changed_when: true
+      failed_when: false
+
     # ------------------------------------------------------------ tuning
     - name: Disable swap now
       ansible.builtin.command: swapoff -a

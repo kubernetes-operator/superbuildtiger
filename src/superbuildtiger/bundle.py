@@ -41,6 +41,16 @@ NODE_ROLES = ("control-plane", "worker", "infra", "network")
 _HOSTNAME = re.compile(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
 _FQDN = re.compile(r"^(?=.{1,253}$)([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$")
 _USER = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
+# Deploy-node base directory (Playce standard layout, see README / ADR 0008).
+BASE_DIR = "/playcecloud"
+# Group-vars placeholders: the registry / file repository endpoints are decided on site (this Deploy Node,
+# or an existing registry/repository), so install.sh substitutes them when it renders the inventory.
+TOKENS = {
+    "registry": "PLAYCE_REGISTRY",                    # registry_host: host:port[/project]
+    "registry_hostport": "PLAYCE_REGISTRY_HOSTPORT",  # containerd mirror prefix: host:port
+    "registry_url": "PLAYCE_REGISTRY_URL",            # containerd mirror endpoint: http(s)://host:port
+    "files_url": "PLAYCE_FILES_URL",                  # files_repo: <repository>/kubernetes
+}
 _KUBE = re.compile(r"^v?\d+\.\d+\.\d+$")
 _CIDR_KEYS = (("pod_cidr", "kube_pods_subnet"), ("service_cidr", "kube_service_addresses"))
 
@@ -169,7 +179,24 @@ class Readiness:
 
 def inventory_of(design: dict) -> dict:
     inv = design.get("inventory") or {}
-    return {"ssh_user": inv.get("ssh_user") or "", "nodes": [n for n in inv.get("nodes") or [] if isinstance(n, dict)]}
+    return {"ssh_user": (inv.get("ssh_user") or "").strip(),
+            "nodes": [n for n in inv.get("nodes") or [] if isinstance(n, dict)]}
+
+
+def site_inputs(spec: dict, design: dict, mode: str) -> list[str]:
+    """Values left blank in the design that install.sh will ask for on site."""
+    inv = inventory_of(design)
+    out = []
+    for i, n in enumerate(inv["nodes"], 1):
+        role = ",".join(n.get("roles") or []) or "?"
+        miss = [k for k, lab in (("name", "이름"), ("ip", "IP")) if not str(n.get(k) or "").strip()]
+        if miss:
+            out.append(f"{i}번 노드({role}) " + "·".join("이름" if m == "name" else "IP" for m in miss))
+    if not inv["ssh_user"]:
+        out.append("SSH 사용자")
+    if mode == "airgap" and not ((spec.get("bastion") or {}).get("host") or "").strip():
+        out.append("Bastion 주소")
+    return out
 
 
 def check_readiness(spec: dict, design: dict, *, confirmed: bool, release_line: dict | None,
@@ -215,21 +242,23 @@ def check_readiness(spec: dict, design: dict, *, confirmed: bool, release_line: 
     for i, n in enumerate(nodes):
         nm, ip = str(n.get("name") or "").strip(), str(n.get("ip") or "").strip()
         roles = n.get("roles") or []
-        if not _HOSTNAME.match(nm):
+        if nm and not _HOSTNAME.match(nm):
             errs.append(f"{i + 1}번 노드 이름 {nm!r}: 소문자·숫자·하이픈(RFC1123)")
-        if not is_ip(ip):
+        if ip and not is_ip(ip):
             errs.append(f"{nm or i + 1}: IP {ip!r} 형식 오류")
         if not roles or any(x not in NODE_ROLES for x in roles):
             errs.append(f"{nm or i + 1}: 역할 {roles} (허용 {', '.join(NODE_ROLES)})")
-        if nm in names:
+        if nm and nm in names:
             errs.append(f"노드 이름 중복 {nm}")
-        if ip in ips:
+        if ip and ip in ips:
             errs.append(f"IP 중복 {ip}")
-        names.add(nm)
-        ips.add(ip)
+        if nm:
+            names.add(nm)
+        if ip:
+            ips.add(ip)
     cps = [n for n in nodes if "control-plane" in (n.get("roles") or [])]
     if not nodes:
-        errs.append("설치 대상 노드(이름·IP·역할)를 입력하세요")
+        errs.append("설치 대상 노드 구성(역할별 대수)이 없습니다 — 이름·IP는 비워 두면 현장에서 입력합니다")
     elif not cps:
         errs.append("control-plane 노드가 최소 1대 필요합니다")
     elif len(cps) % 2 == 0:
@@ -241,7 +270,11 @@ def check_readiness(spec: dict, design: dict, *, confirmed: bool, release_line: 
         errs.append(f"설계상 노드 {total_want}대 ≠ 입력 {len(nodes)}대 (설계 또는 노드 목록을 맞추세요)")
     r.add("INVENTORY", not errs, "; ".join(errs) if errs else f"노드 {len(nodes)}대 (control-plane {len(cps)})")
     su = inv["ssh_user"]
-    r.add("SSH_USER", bool(_USER.match(su or "")), f"SSH 사용자 {su}" if _USER.match(su or "") else "SSH 접속 사용자 이름을 입력하세요 (sudo 권한 필요; 키는 번들에 포함하지 않음)")
+    if su:
+        r.add("SSH_USER", bool(_USER.match(su)), f"SSH 사용자 {su}" if _USER.match(su) else f"SSH 사용자 {su!r} 형식 오류")
+    missing = site_inputs(spec, design, mode)
+    if missing:
+        r.add("SITE_INPUT", True, "현장 입력 (install.sh 실행 중 질문): " + ", ".join(missing), "warning")
 
     # network values
     cni = (c.get("cni") or "").lower()
@@ -263,9 +296,10 @@ def check_readiness(spec: dict, design: dict, *, confirmed: bool, release_line: 
 
     # air-gap specifics
     if mode == "airgap":
-        bh = (spec.get("bastion") or {}).get("host")
-        r.add("BASTION_HOST", is_host(bh or ""), f"Bastion {bh} (이미지 레지스트리 :{REGISTRY_PORT}, 파일 저장소 :{FILES_PORT})"
-              if is_host(bh or "") else "Air-gap 설치에는 Bastion IP/FQDN이 필요합니다 (노드가 레지스트리·파일 저장소로 접속)")
+        bh = ((spec.get("bastion") or {}).get("host") or "").strip()
+        if bh:
+            r.add("BASTION_HOST", is_host(bh), f"Bastion {bh} (이미지 레지스트리 :{REGISTRY_PORT}, 파일 저장소 :{FILES_PORT})"
+                  if is_host(bh) else f"Bastion 주소 {bh!r} 형식 오류 (IP 또는 FQDN)")
         arch = c.get("arch") or "amd64"
         if release_line and r.kubernetes_version:
             s, cands = assets.find("kubespray", tag, arch, r.kubernetes_version)
@@ -311,8 +345,10 @@ def check_readiness(spec: dict, design: dict, *, confirmed: bool, release_line: 
 def render_inventory(cluster_name: str, design: dict) -> str:
     inv = inventory_of(design)
     hosts, cp, node, labels = {}, [], [], {}
-    for n in inv["nodes"]:
-        nm, ip, roles = n["name"].strip(), n["ip"].strip(), n.get("roles") or []
+    for i, n in enumerate(inv["nodes"], 1):
+        nm, ip, roles = str(n.get("name") or "").strip(), str(n.get("ip") or "").strip(), n.get("roles") or []
+        nm = nm or f"site-input-{i}"
+        ip = ip or None
         h = {"ansible_host": ip, "ip": ip, "access_ip": ip}
         extra = [r for r in roles if r in ("infra", "network")]
         if extra:
@@ -325,7 +361,7 @@ def render_inventory(cluster_name: str, design: dict) -> str:
     if not node:  # single-node / converged: control planes schedule workloads
         node = list(cp)
     doc = {"all": {
-        "vars": {"ansible_user": inv["ssh_user"], "ansible_become": True},
+        "vars": {"ansible_user": inv["ssh_user"] or None, "ansible_become": True},
         "hosts": hosts,
         "children": {
             "kube_control_plane": {"hosts": {h: None for h in cp}},
@@ -335,7 +371,9 @@ def render_inventory(cluster_name: str, design: dict) -> str:
             "calico_rr": {"hosts": {}},
         },
     }}
-    return f"# Generated by SuperBuildTiger for cluster {cluster_name}. No credentials are stored here.\n" + to_yaml(doc)
+    return (f"# Generated by SuperBuildTiger for cluster {cluster_name}. No credentials are stored here.\n"
+            "# Reference only: install.sh re-renders this file on the Bastion with the values confirmed/entered on site.\n"
+            + to_yaml(doc))
 
 
 def render_k8s_cluster(spec: dict, tag: str, kube_version: str | None, set_version: bool) -> str:
@@ -376,20 +414,20 @@ def render_all(spec: dict) -> str:
     return "# Generated by SuperBuildTiger.\n" + (to_yaml(out) if out else "{}\n")
 
 
-def render_offline(bastion_host: str, sample_text: str | None) -> str:
+def render_offline(sample_text: str | None) -> str:
     """Enable every commented override in the release's own offline.yml sample that points at
-    files_repo/registry_host, so URL layouts always match the pinned Kubespray release."""
-    reg = f"{bastion_host}:{REGISTRY_PORT}"
-    files = f"http://{bastion_host}:{FILES_PORT}/offline-files"
+    files_repo/registry_host, so URL layouts always match the pinned Kubespray release.
+    Endpoints are placeholders (TOKENS) substituted on site by install.sh."""
     head = {
-        "registry_host": reg,
-        "files_repo": files,
+        "registry_host": TOKENS["registry"],
+        "files_repo": TOKENS["files_url"],
         "containerd_registries_mirrors": [{
-            "prefix": reg,
-            "mirrors": [{"host": f"http://{reg}", "capabilities": ["pull", "resolve"], "skip_verify": True}],
+            "prefix": TOKENS["registry_hostport"],
+            "mirrors": [{"host": TOKENS["registry_url"], "capabilities": ["pull", "resolve"], "skip_verify": True}],
         }],
     }
-    lines = ["# Generated by SuperBuildTiger: air-gap overrides served from the Bastion (install.sh repo).",
+    lines = ["# Generated by SuperBuildTiger: air-gap overrides. Endpoint placeholders are filled in by install.sh",
+             "# (Deploy Node registry/repository under /playcecloud, or an existing registry/repository chosen on site).",
              to_yaml(head).rstrip("\n"), "", "# Overrides enabled from this release's inventory/sample/group_vars/all/offline.yml"]
     enabled = 0
     for raw in (sample_text or "").splitlines():
@@ -455,9 +493,11 @@ def check_bundle(items: list[ClusterInput], mode: str, bastion_os: str | None, a
                      "클러스터 이름(=kubectl context) 고유" if len(set(names)) == len(names) else f"클러스터 이름 중복: {names}"))
     sites = {i.spec["site"]["id"] for i in items}
     out.append(Check("SAME_SITE", len(sites) == 1, "같은 현장(Site)" if len(sites) == 1 else "한 번들의 클러스터는 같은 현장이어야 합니다"))
-    hosts = {(i.spec.get("bastion") or {}).get("host") for i in items}
-    out.append(Check("SAME_BASTION", len(hosts) == 1, "공용 Bastion 동일" if len(hosts) == 1 else f"Bastion이 서로 다릅니다: {sorted(map(str, hosts))}"))
-    ips = [n["ip"] for i in items for n in inventory_of(i.design)["nodes"]]
+    hosts = {((i.spec.get("bastion") or {}).get("host") or "").strip() for i in items} - {""}
+    out.append(Check("SAME_BASTION", len(hosts) <= 1, ("공용 Bastion 동일" if hosts else "Bastion 주소는 현장에서 입력")
+                     if len(hosts) <= 1 else f"Bastion이 서로 다릅니다: {sorted(hosts)}"))
+    ips = [str(n.get("ip") or "").strip() for i in items for n in inventory_of(i.design)["nodes"]]
+    ips = [x for x in ips if x]
     dup = sorted({x for x in ips if ips.count(x) > 1})
     out.append(Check("NODE_IPS_DISJOINT", not dup, "클러스터 간 노드 IP 중복 없음" if not dup else f"여러 클러스터에 같은 IP: {', '.join(dup)}"))
     if mode == "airgap":
@@ -474,20 +514,28 @@ def render_readme(manifest: dict) -> str:
     from string import Template
     clusters = "\n".join(
         f"| {c['name']} | Kubespray {c['engine_release']} | K8s {c.get('kube_version') or '기본'} | {c.get('os_key') or '-'} | "
-        f"{len(c['nodes'])} ({', '.join(n['name'] + ' ' + n['ip'] for n in c['nodes'])}) |" for c in manifest["clusters"])
+        f"{len(c['nodes'])} ({', '.join((n['name'] or '현장입력') + ' ' + (n['ip'] or '현장입력') for n in c['nodes'])}) |"
+        for c in manifest["clusters"])
     warns = "\n".join(f"- [{w['cluster']}] {w['message']}" for w in manifest["warnings"]) or "- 없음"
     tpl = Template((TEMPLATES / "README.md.tmpl").read_text(encoding="utf-8"))
     airgap = manifest["mode"] == "airgap"
-    return tpl.safe_substitute(
+    bh = manifest["bastion"]["host"] or "<현장 입력>"
+    site_note = "\n".join(f"- [{c['name']}] {x}" for c in manifest["clusters"] for x in c.get("site_inputs") or []) \
+        or "- 없음 (모든 값이 번들에 포함됨 — 설치 중 확인·수정 가능)"
+    return tpl.safe_substitute(site_inputs=site_note,
         bundle_id=manifest["bundle_id"], created=manifest["created_at"], mode=manifest["mode"],
         mode_label="Air-gap (저장소·이미지·OS 패키지 포함)" if airgap else "Online (설치 시 인터넷 사용)",
-        bastion=manifest["bastion"]["host"] or "-", bastion_os=manifest["bastion"].get("os_key") or "-",
-        registry=f"{manifest['bastion']['host']}:{REGISTRY_PORT}" if airgap else "-",
-        files_repo=f"http://{manifest['bastion']['host']}:{FILES_PORT}/" if airgap else "-",
+        bastion=bh if airgap else (manifest["bastion"]["host"] or "-"), bastion_os=manifest["bastion"].get("os_key") or "-",
+        registry=f"{bh}:{REGISTRY_PORT}" if airgap else "-",
+        files_repo=f"http://{bh}:{FILES_PORT}/" if airgap else "-",
         clusters=clusters, warnings=warns, first=manifest["clusters"][0]["name"],
         verified_note=("> ⚠ 포함된 Kubespray 릴리스는 upstream 릴리스이며 **Playce 검증 전**입니다. 생성자가 사용을 승인했습니다."
                        if manifest["unverified_release_accepted"] else ""),
     )
+
+
+def readme_name(filename: str) -> str:
+    return re.sub(r"\.tar(\.gz)?$", "", filename) + ".README.md"
 
 
 def build_bundle(*, bundle_id: str, items: list[ClusterInput], mode: str, bastion_os: str | None, out_dir: Path,
@@ -496,7 +544,10 @@ def build_bundle(*, bundle_id: str, items: list[ClusterInput], mode: str, bastio
     if not items or any(not i.readiness.ready for i in items):
         raise ValueError("readiness checks failed; refusing to build")
     first = items[0].spec
-    bastion_host = (first.get("bastion") or {}).get("host") or ""
+    bastion_host = ((first.get("bastion") or {}).get("host") or "").strip()
+    if not bastion_host:
+        bastion_host = next((((i.spec.get("bastion") or {}).get("host") or "").strip() for i in items
+                             if ((i.spec.get("bastion") or {}).get("host") or "").strip()), "")
     label = safe_name(label or (items[0].spec["cluster"].get("name") if len(items) == 1 else first["site"]["name"]) or "site")
     top = f"playce-kube-{label}"
     files: dict[str, bytes] = {}
@@ -514,7 +565,7 @@ def build_bundle(*, bundle_id: str, items: list[ClusterInput], mode: str, bastio
             assets[rel] = (repo.root / f["path"], f)
             pk = [p for p in repo.manifest.get("available_packages", []) if p != "podman"]
             os_repos[key] = {"key": key, "arch": arch, "format": repo.manifest["format"], "family": repo.manifest.get("family"),
-                             "path": rel, "packages": pk}
+                             "path": rel, "packages": pk, "available": sorted(repo.manifest.get("available_packages", []))}
 
     for it in items:
         c, rd, line = it.spec["cluster"], it.readiness, it.release_line
@@ -535,7 +586,7 @@ def build_bundle(*, bundle_id: str, items: list[ClusterInput], mode: str, bastio
             s = rd.asset_set
             set_dir = f"assets/kubespray/{s.release}/{s.arch}/k8s-{s.kubernetes_version}"
             files[f"{inv_dir}/group_vars/all/offline.yml"] = render_offline(
-                bastion_host, offline_sample_from_tar(s.path_of("engine-source"))).encode()
+                offline_sample_from_tar(s.path_of("engine-source"))).encode()
             runner = s.manifest.get("runner_image") or runner
             if set_dir not in asset_sets:
                 fmap = {}
@@ -556,7 +607,10 @@ def build_bundle(*, bundle_id: str, items: list[ClusterInput], mode: str, bastio
             "engine_release": tag, "commit": line["commit"], "runner_image": runner, "kube_version": kube,
             "arch": c.get("arch") or "amd64", "os_key": rd.os_key or os_key_for(c.get("os"), c.get("os_release")),
             "cni": c.get("cni"), "api_endpoint": c.get("api_endpoint"), "ssh_user": inv["ssh_user"],
-            "nodes": [{"name": n["name"].strip(), "ip": n["ip"].strip(), "roles": n.get("roles") or []} for n in inv["nodes"]],
+            "nodes": [{"name": str(n.get("name") or "").strip(), "ip": str(n.get("ip") or "").strip(),
+                       "roles": n.get("roles") or []} for n in inv["nodes"]],
+            "design_node_counts": {k: int((c.get("nodes") or {}).get(k) or 0) for k in ("control_plane", "workers", "network", "infra")},
+            "site_inputs": site_inputs(it.spec, it.design, mode),
             "asset_set": set_dir,
         })
         warnings += [{"cluster": name, **x.as_dict()} for x in rd.checks if x.severity == "warning"]
@@ -568,7 +622,7 @@ def build_bundle(*, bundle_id: str, items: list[ClusterInput], mode: str, bastio
         "schema": "playce.superbuildtiger.installer/v2", "bundle_id": bundle_id, "mode": mode,
         "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "bastion": {"host": bastion_host, "os_key": bastion_os},
-        "ports": {"registry": REGISTRY_PORT, "files": FILES_PORT}, "work_dir_default": "/opt/playce-kube",
+        "ports": {"registry": REGISTRY_PORT, "files": FILES_PORT}, "base_dir": BASE_DIR, "tokens": TOKENS,
         "asset_sets": list(asset_sets.values()), "os_repos": list(os_repos.values()), "clusters": clusters,
     }
     files["bundle.json"] = (json.dumps(bundle_json, ensure_ascii=False, indent=2) + "\n").encode()
@@ -616,4 +670,6 @@ def build_bundle(*, bundle_id: str, items: list[ClusterInput], mode: str, bastio
     os.replace(tmp, final)
     sha = hw.h.hexdigest()
     (out_dir / (filename + ".sha256")).write_text(f"{sha}  {filename}\n", encoding="utf-8")
+    # The installer manual also stays on the build site (served by GET /v1/bundles/{id}/readme).
+    (out_dir / readme_name(filename)).write_bytes(files["README.md"])
     return BuiltBundle(final, sha, final.stat().st_size, filename, manifest)

@@ -114,3 +114,37 @@
 - UI: 함께 넣을 클러스터 선택, Bastion OS, 자산 누락 시 인터넷 빌드 실행/안내 + 진행 로그.
 - 테스트: 단위 91개(1개는 root 환경에서 skip), 브라우저 E2E 9단계(OS 저장소 누락 → 빌드 안내 → READY → 다운로드 → 현장 verify). 인스톨러 접속 테스트 흐름을 응답 없는 TEST-NET IP로 확인.
 - 미수행: 실제 빌드 실행(수 GB 다운로드 — 이 세션에서 권한 정책으로 차단됨), 실제 노드 prepare/deploy.
+
+## Sprint 03b — 현장 입력 (site inputs)
+
+- 노드 이름·IP, SSH 사용자, Bastion 주소는 **비워 두고 번들을 생성**할 수 있다. 준비 점검에서 차단(blocker)이 아니라
+  `SITE_INPUT` 경고로 표시되며, 입력된 값은 여전히 형식·중복 검사를 받는다. 역할별 대수(설계 토폴로지)는 그대로 필수.
+- 번들: `bundle.json`의 빈 값 유지 + `clusters[].site_inputs`, `design_node_counts`. Bastion 미정이면 group_vars에
+  `PLAYCE_BASTION_HOST` 자리표시자를 쓰고 `install.sh`가 치환한다. README에 "현장에서 입력할 값" 섹션.
+- 인스톨러: Bastion 주소(감지 IP 기본값) → 클러스터별 빈 이름·IP·SSH 사용자 입력 → 메뉴(노드 수정/추가/삭제·역할 변경,
+  SSH 사용자·키, Bastion 주소) → 검증(이름 RFC1123·IP 형식·번들 전체 IP 중복·CP 홀수). 설계와 대수가 다르면 경고 후
+  `site_changed_topology`로 기록. SSH 키 미등록 노드는 **노드 비밀번호로 키 자동 등록**(OpenSSH `SSH_ASKPASS`, sshpass 불필요),
+  sudo 비밀번호가 필요하면 입력받아 Ansible 실행 동안만 0600 임시 파일(`-e @become.json`)로 전달 후 삭제.
+  비밀번호는 `state.json`·로그에 저장하지 않는다. `--yes`(비대화형)에서 필수 값이 비면 중단.
+- 상단 「Installer 생성」 버튼은 Build Plan이 아니라 설치 번들 준비 점검으로 연결 (Build Plan은 검토용 보조 버튼).
+
+## Sprint 03c — Deploy Node 표준 구조 (/playcecloud), 환경 점검, 기존 자원 재사용, 로컬 저장소·버전 고정
+
+- 기본 경로 `/playcecloud` (`--base`/`PLAYCE_BASE`로 변경 가능): `conf/{registry,repository}`, `data/registry(/docker)`,
+  `data/repositories/{kubernetes,helm-chart,os,certs}`, `data/nfsshare`, `playcekube/(script/install_playcekube, installer,
+  playbooks, state/<번들>.json, logs)`, `srcdata`(번들 압축 해제 위치), `kubespray`(마지막 사용 릴리스, `inventory/<클러스터>`).
+  `kubespray/venv`는 예약 경로 — 실행은 번들의 Kubespray runner 이미지가 `/playcecloud/kubespray`를 마운트해 수행
+  (venv 오프라인 구성은 Deploy Node Python 버전별 wheel 수집이 필요해 후속).
+- 번들 group_vars의 저장소·레지스트리 주소는 자리표시자(`PLAYCE_REGISTRY`, `PLAYCE_REGISTRY_HOSTPORT`, `PLAYCE_REGISTRY_URL`,
+  `PLAYCE_FILES_URL`)이며 install.sh가 현장 선택(이 Deploy Node / 기존 저장소·레지스트리, 포트 변경)으로 치환.
+  `files_repo` = `<저장소>/kubernetes` (offline-files 아카이브의 최상위 디렉터리를 벗겨 `data/repositories/kubernetes`에 해제).
+- install.sh 2단계 `env`: OS·커널, CPU, 메모리, 디스크(번들 자산 ×2.2 + 5GiB), 인터페이스·IP, 기본 경로, 노드 IP별 `ip route get`,
+  DNS(nameserver·hostname 해석), NTP 동기화·TZ, SELinux, 방화벽, 포트 사용 여부(소유 프로세스), 런타임, 필수 명령 → 표 + JSON 보고서.
+- 3단계 Deploy Node 구성: 로컬 OS 저장소를 기본 저장소로 등록(기존 설정은 `conf/repository/os-backup-*`), 유틸리티는 로컬 저장소에서만
+  설치 후 버전 고정(apt-mark hold / dnf versionlock, 없으면 dnf.conf exclude; `conf/repository/pinned-packages.txt`).
+  기존 Docker(중지 시 시작 제안)/Podman 사용, 없을 때만 podman 설치. 저장소·레지스트리는 포트가 사용 중이면 동작 중인 Playce 저장소/
+  레지스트리 재사용·다른 포트·기존 자원 지정 중 선택. 기존 저장소는 `playce-repo.json`의 번들 ID로 동기화 확인, 기존 레지스트리는
+  `/v2/` 확인 + (인증 필요 시) 운영자가 미리 `docker/podman login`. Docker + http 외부 레지스트리는 insecure-registries 등록 제안.
+- 노드 준비(prepare.yml)도 설치 패키지 버전 고정(기본 예, 질문으로 끌 수 있음).
+- 빌드 서버: 번들 옆에 `<archive>.README.md` 저장, `GET /v1/bundles/{id}/readme`(파일이 없으면 manifest로 재생성),
+  웹 화면 「설명서 보기/다운로드」와 생성 이력의 「설명서」. 설치 안내는 `/playcecloud/srcdata` 기준.

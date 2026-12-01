@@ -104,11 +104,17 @@ def _network(n: dict, idx: int) -> dict:
     }
 
 
+def _site(v) -> str:
+    """Blank (or the UI's '미정') means: entered on site by install.sh."""
+    v = str(v or "").strip()
+    return "" if v in ("미정", "현장 입력", "TBD") else v
+
+
 def _inv_node(n: dict) -> dict:
     roles = n.get("roles")
     if isinstance(roles, str):
         roles = [r.strip() for r in roles.split(",") if r.strip()]
-    return {"name": str(n.get("name") or "").strip(), "ip": str(n.get("ip") or "").strip(),
+    return {"name": _site(n.get("name")), "ip": _site(n.get("ip")),
             "roles": [str(r) for r in (roles or [])]}
 
 
@@ -158,7 +164,7 @@ def from_mockup_v08(spec: dict) -> tuple[dict, list[str]]:
         "bastion_nfs_validation": bool(spec.get("bastionNfs")),
         "validation": {"profile": spec.get("validation") or None},
         "inventory": {
-            "ssh_user": (spec.get("sshUser") or "").strip(),
+            "ssh_user": _site(spec.get("sshUser")),
             "nodes": [_inv_node(n) for n in (spec.get("installNodes") or []) if isinstance(n, dict)],
         },
         "ui_extra": {},

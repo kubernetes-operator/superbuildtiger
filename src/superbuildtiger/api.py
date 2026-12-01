@@ -114,6 +114,7 @@ def openapi_document() -> dict:
             "/v1/bundles": {"post": op("Generate installable Kubespray bundle (409 BUNDLE_NOT_READY with failing checks)", "bundles", "BundleCreate", "201")},
             "/v1/bundles/{bundleId}": {"get": op("Bundle state, sha256, server path", "bundles")},
             "/v1/bundles/{bundleId}/download": {"get": op("Download bundle archive (tar / tar.gz)", "bundles")},
+            "/v1/bundles/{bundleId}/readme": {"get": op("Installer manual (README.md) kept on the build site", "bundles")},
         },
         "components": {"schemas": {
             "CustomerCreate": {"type": "object", "required": ["code", "name"],
@@ -523,6 +524,13 @@ class ApiHandler(BaseHTTPRequestHandler):
     def get_bundle(self, p, body, bid):
         return self._send(200, self.store.get_bundle(p, bid))
 
+    @route("GET", r"/v1/bundles/([A-Za-z0-9-]+)/readme")
+    def bundle_readme(self, p, body, bid):
+        text, name = self.store.bundle_readme(p, bid)
+        disp = "attachment" if self.query.get("download") == ["1"] else "inline"
+        return self._send(200, None, raw=text.encode("utf-8"), content_type="text/markdown; charset=utf-8",
+                          headers={"Content-Disposition": f'{disp}; filename="{name}"'})
+
     @route("GET", r"/v1/bundles/([A-Za-z0-9-]+)/download")
     def download_bundle(self, p, body, bid):
         path, filename = self.store.bundle_file(p, bid)
@@ -569,7 +577,7 @@ def serve(db_path: str, users_file: str, host: str = "127.0.0.1", port: int = 87
     server = make_server(store, host, port, auth=auth,
                          builder=BuilderService(assets_dir, Path(bundles_dir).parent / "build-logs", enabled=builder))
     real_port = server.server_address[1]
-    print(f"SuperBuildTiger local API (PLAN ONLY): http://{host}:{real_port}/healthz", flush=True)
+    print(f"SuperBuildTiger local API (plan + installable bundles; never executes installs): http://{host}:{real_port}/healthz", flush=True)
     print(f"Installer UI (v0.8 mockup + API bridge): http://{host}:{real_port}/{MOCKUP_FILE}", flush=True)
     print(f"Database: {db_path} (planning metadata only; no secrets; NOT encrypted)", flush=True)
     print(f"Login: password file {users_file}", flush=True)

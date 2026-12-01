@@ -47,11 +47,12 @@ OS_TARGETS = {
 PLAYCE_PACKAGES = {
     "deb": ["chrony", "nfs-common", "lvm2", "jq", "python3", "podman", "conntrack", "ipvsadm", "ipset",
             "iptables", "socat", "ebtables", "curl", "rsync", "tar", "unzip", "openssl", "ca-certificates",
-            "bash-completion", "iputils-ping", "netcat-openbsd", "tcpdump", "sysstat", "nftables"],
+            "bash-completion", "iputils-ping", "netcat-openbsd", "tcpdump", "sysstat", "nftables", "openssh-client"],
     "rpm": ["chrony", "nfs-utils", "lvm2", "jq", "python3", "podman", "conntrack-tools", "ipvsadm", "ipset",
             "iptables", "socat", "ebtables", "curl", "rsync", "tar", "unzip", "openssl", "ca-certificates",
             "bash-completion", "iputils", "nmap-ncat", "tcpdump", "sysstat", "nftables", "container-selinux",
-            "libseccomp", "device-mapper-libs", "iproute", "nss", "python3-libselinux"],
+            "libseccomp", "device-mapper-libs", "iproute", "nss", "python3-libselinux",
+            "python3-dnf-plugin-versionlock", "openssh-clients"],
 }
 
 

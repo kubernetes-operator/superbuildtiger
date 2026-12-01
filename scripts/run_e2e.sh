@@ -30,4 +30,4 @@ for _ in $(seq 1 30); do curl -fsS "http://127.0.0.1:$PORT/healthz" >/dev/null 2
 node scripts/e2e_build_plan_ui.mjs "http://127.0.0.1:$PORT" "$OUT"
 # Site-side check of the downloaded bundle: extract and run `install.sh verify` (checksums only, no changes)
 B=$(cat "$OUT/bundle-path.txt"); mkdir -p "$OUT/site" && tar -xf "$B" -C "$OUT/site"
-(cd "$OUT"/site/playce-kube-* && ./install.sh verify --work-dir "$PWD/../../site-work" && python3 -c "import json;b=json.load(open('bundle.json'));print('  bundle.json:',b['mode'],[c['name'] for c in b['clusters']],[r['key'] for r in b['os_repos']])")
+(cd "$OUT"/site/playce-kube-* && ./install.sh verify --base "$PWD/../../site-work" && python3 -c "import json;b=json.load(open('bundle.json'));print('  bundle.json:',b['mode'],[c['name'] for c in b['clusters']],[r['key'] for r in b['os_repos']])")

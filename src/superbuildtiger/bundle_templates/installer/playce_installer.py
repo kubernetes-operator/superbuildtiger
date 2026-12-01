@@ -1,26 +1,34 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Playce Kube air-gap installer — runs on the deploy server (Bastion), as root.
+"""Playce Kube air-gap installer — runs on the Deploy Node (Bastion), as root.
 
 Generated into every installer bundle by SuperBuildTiger. Python 3.6+ standard library only.
 
+Standard Deploy Node layout (base /playcecloud, override with --base / PLAYCE_BASE):
+  conf/registry  conf/repository                 registry / repository config files
+  data/registry(/docker)                         container images (registry storage)
+  data/repositories/{kubernetes,helm-chart,os,certs}   file repository web root (kubernetes = Kubespray files_repo)
+  data/nfsshare                                  test NAS path
+  playcekube/ (installer, playbooks, state, logs)  playcekube/script/install_playcekube
+  srcdata/                                       extracted bundles (this bundle should live here)
+  kubespray/ (inventory/<cluster>)  kubespray/venv(reserved)   last used Kubespray release
+
 Flow (interactive wizard, `sudo ./install.sh`):
   1. 번들 검증            SHA256SUMS
-  2. Bastion 구성         container runtime (offline bootstrap if missing), file/OS repository (nginx :8080),
-                          image registry (registry:2 :5000), image push, kubectl
-  3. 클러스터별
-     a. 설정 확인         nodes / IP / roles / SSH user — editable
-     b. 접속 테스트       ping, TCP 22, SSH key, sudo, OS, CPU/메모리/디스크, 시간차, 노드→Bastion 저장소 접근
-     c. 노드 준비         OS 저장소 전환, 필수 패키지 설치, 튜닝 (swap, 커널 모듈, sysctl, limits, 방화벽, SELinux, hosts, 시간)
-     d. 클러스터 설치     Kubespray cluster.yml (공식 실행 이미지, 오프라인 설정)
-     e. kubeconfig        ~/.kube/config 에 context=<클러스터 이름> 으로 병합 → kubectl config use-context <이름>
+  2. Deploy Node 환경 점검 OS, CPU, memory, disk, network/route, DNS, NTP, SELinux/firewall, ports, runtime
+  3. Deploy Node 구성     local OS repository as default + pinned utilities, container runtime (existing Docker/Podman
+                          or podman from the local repo), file repository (local nginx or existing), registry (local
+                          registry:2 or existing), image push, Kubespray source, kubectl
+  4. 클러스터별           settings (site inputs) → access tests → node preparation → Kubespray cluster.yml → kubeconfig
 
-Every step can also be run alone:  sudo ./install.sh <verify|repo|check|prepare|deploy|kubeconfig|status|contexts|reset> [cluster]
+Every step can also be run alone:
+  sudo ./install.sh <verify|env|repo|check|prepare|deploy|kubeconfig|status|contexts|reset> [cluster]
 """
 from __future__ import print_function
 
 import argparse
 import datetime
+import getpass
 import hashlib
 import ipaddress
 import json
@@ -33,11 +41,24 @@ import sys
 import tarfile
 import tempfile
 import time
+import unicodedata
 
-HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+HERE = os.environ.get("PLAYCE_BUNDLE_DIR") or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BUNDLE = json.load(open(os.path.join(HERE, "bundle.json")))
 ASSUME_YES = False
 NAME_RE = re.compile(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
+USER_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
+ROLE_CHOICES = [["control-plane"], ["worker"], ["control-plane", "worker"], ["infra"], ["network"]]
+TOK = BUNDLE.get("tokens") or {"registry": "PLAYCE_REGISTRY", "registry_hostport": "PLAYCE_REGISTRY_HOSTPORT",
+                               "registry_url": "PLAYCE_REGISTRY_URL", "files_url": "PLAYCE_FILES_URL"}
+DEFAULT_BASE = BUNDLE.get("base_dir") or "/playcecloud"
+# Utilities installed on the Deploy Node from the LOCAL repository only (missing ones), then version-pinned.
+DEPLOY_UTILS = {
+    "deb": ["curl", "tar", "rsync", "jq", "openssh-client", "iputils-ping", "chrony", "unzip", "openssl",
+            "ca-certificates", "bash-completion", "python3"],
+    "rpm": ["python3-dnf-plugin-versionlock", "curl", "tar", "rsync", "jq", "openssh-clients", "iputils", "chrony",
+            "unzip", "openssl", "ca-certificates", "bash-completion", "python3"],
+}
 
 B, R, G, Y, C, X = "\033[1m", "\033[31m", "\033[32m", "\033[33m", "\033[36m", "\033[0m"
 if not sys.stdout.isatty():
@@ -67,7 +88,9 @@ class Abort(Exception):
 
 def ask(prompt, default=None, validate=None):
     while True:
-        if ASSUME_YES and default is not None:
+        if ASSUME_YES:
+            if default is None:
+                raise Abort("비대화형(--yes) 실행에서 입력이 필요한 값이 비어 있습니다: " + prompt)
             return default
         sfx = " [" + str(default) + "]" if default not in (None, "") else ""
         try:
@@ -82,6 +105,16 @@ def ask(prompt, default=None, validate=None):
                 bad(err)
                 continue
         return v
+
+
+def secret(prompt):
+    """Read a password without echo. Kept in memory only — never written to state.json or logs."""
+    if ASSUME_YES:
+        raise Abort("비대화형(--yes) 실행에서는 비밀번호를 입력할 수 없습니다: " + prompt)
+    try:
+        return getpass.getpass("  ? " + prompt + ": ")
+    except EOFError:
+        raise Abort("입력이 종료되었습니다")
 
 
 def yes(prompt, default=True):
@@ -110,12 +143,20 @@ def confirm_word(word, message):
         raise Abort("취소되었습니다")
 
 
+def dwidth(t):
+    """Display width (Korean/CJK = 2 columns, ANSI colors = 0)."""
+    t = re.sub(r"\033\[[0-9;]*m", "", str(t))
+    return sum(2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1 for ch in t)
+
+
 def table(rows, header):
-    w = [max(len(str(r[i])) for r in [header] + rows) for i in range(len(header))]
-    line = "  " + "  ".join(str(h).ljust(w[i]) for i, h in enumerate(header))
-    print(B + line + X)
+    w = [max(dwidth(r[i]) for r in [header] + rows) for i in range(len(header))]
+
+    def fmt(r):
+        return "  " + "  ".join(str(c) + " " * (w[i] - dwidth(c)) for i, c in enumerate(r)).rstrip()
+    print(B + fmt(header) + X)
     for r in rows:
-        print("  " + "  ".join(str(c).ljust(w[i]) for i, c in enumerate(r)))
+        print(fmt(r))
 
 
 def valid_ip(v):
@@ -134,29 +175,68 @@ def valid_host(v):
     return "IP 또는 FQDN을 입력하세요"
 
 
-# --------------------------------------------------------------------------- process helpers
+# --------------------------------------------------------------------------- layout / state
+class Paths(object):
+    """Playce standard Deploy Node directory layout."""
+
+    def __init__(self, base):
+        j = os.path.join
+        self.base = base
+        self.conf_registry = j(base, "conf", "registry")
+        self.conf_repo = j(base, "conf", "repository")
+        self.data_registry = j(base, "data", "registry")
+        self.data_registry_docker = j(base, "data", "registry", "docker")
+        self.repos = j(base, "data", "repositories")
+        self.repo_k8s = j(self.repos, "kubernetes")
+        self.repo_helm = j(self.repos, "helm-chart")
+        self.repo_os = j(self.repos, "os")
+        self.repo_certs = j(self.repos, "certs")
+        self.nfs = j(base, "data", "nfsshare")
+        self.pk = j(base, "playcekube")
+        self.script = j(self.pk, "script")
+        self.state_dir = j(self.pk, "state")
+        self.logs = j(self.pk, "logs")
+        self.playbooks = j(self.pk, "playbooks")
+        self.installer = j(self.pk, "installer")
+        self.srcdata = j(base, "srcdata")
+        self.kubespray = j(base, "kubespray")
+        self.venv = j(self.kubespray, "venv")
+
+    def layout(self):
+        return [self.conf_registry, self.conf_repo, self.data_registry, self.data_registry_docker, self.repos,
+                self.repo_k8s, self.repo_helm, self.repo_os, self.repo_certs, self.nfs, self.pk, self.script,
+                self.state_dir, self.logs, self.playbooks, self.installer, self.srcdata]
+
+
 class Ctx(object):
-    def __init__(self, work_dir):
-        self.work = work_dir
-        self.logs = os.path.join(work_dir, "logs")
-        self.state_path = os.path.join(work_dir, "state.json")
+    def __init__(self, base, persist=True):
+        self.p = Paths(os.path.abspath(base))
+        self.work = self.p.pk
+        self.logs = self.p.logs
+        self.persist = persist
+        self.state_path = os.path.join(self.p.state_dir, BUNDLE["bundle_id"] + ".json")
         self.rt = None
-        for d in (self.work, self.logs):
-            if not os.path.isdir(d):
-                os.makedirs(d)
+        self.secrets = {}   # cluster -> {"ssh": ..., "become": ...}; memory only
+        if persist:
+            for d in (self.p.state_dir, self.p.logs):
+                if not os.path.isdir(d):
+                    os.makedirs(d)
         self.state = json.load(open(self.state_path)) if os.path.exists(self.state_path) else {}
         self.state.setdefault("bundle_id", BUNDLE["bundle_id"])
-        self.state.setdefault("bastion_host", BUNDLE["bastion"]["host"])
+        self.state.setdefault("bastion_host", BUNDLE["bastion"]["host"] or "")
+        self.state.setdefault("endpoints", {})
         self.state.setdefault("clusters", {})
         for c in BUNDLE["clusters"]:
             st = self.state["clusters"].setdefault(c["name"], {})
             st.setdefault("nodes", [dict(n) for n in c["nodes"]])
-            st.setdefault("ssh_user", c["ssh_user"])
+            st.setdefault("ssh_user", c.get("ssh_user") or "")
             st.setdefault("ssh_key", os.path.expanduser("~/.ssh/id_rsa"))
             st.setdefault("steps", {})
         self.save()
 
     def save(self):
+        if not self.persist:
+            return
         tmp = self.state_path + ".tmp"
         with open(tmp, "w") as f:
             json.dump(self.state, f, indent=2, ensure_ascii=False)
@@ -176,15 +256,56 @@ class Ctx(object):
     def logfile(self, name):
         return os.path.join(self.logs, datetime.datetime.now().strftime("%Y%m%d-%H%M%S-") + name + ".log")
 
+    def inv_dir(self, name):
+        return os.path.join(self.p.kubespray, "inventory", name)
 
-def sh(cmd, check=True, capture=False, log=None, env=None, quiet=False, input_text=None):
+    # endpoints chosen on site (this Deploy Node or existing registry/repository)
+    @property
+    def ep(self):
+        return self.state["endpoints"]
+
+    def files_base(self):
+        return (self.ep.get("files_base") or "http://%s:%d" % (self.bastion, BUNDLE["ports"]["files"])).rstrip("/")
+
+    def registry_hostport(self):
+        return self.ep.get("registry") or "%s:%d" % (self.bastion, BUNDLE["ports"]["registry"])
+
+    def registry_url(self):
+        return "%s://%s" % (self.ep.get("registry_scheme") or "http", self.registry_hostport())
+
+    def registry_ref(self):
+        proj = (self.ep.get("registry_project") or "").strip("/")
+        return self.registry_hostport() + ("/" + proj if proj else "")
+
+    def token_values(self):
+        return {TOK["registry_hostport"]: self.registry_hostport(), TOK["registry_url"]: self.registry_url(),
+                TOK["registry"]: self.registry_ref(), TOK["files_url"]: self.files_base() + "/kubernetes"}
+
+
+def substitute_tokens(ctx, text):
+    vals = ctx.token_values()
+    for k in sorted(vals, key=len, reverse=True):   # PLAYCE_REGISTRY_HOSTPORT before PLAYCE_REGISTRY
+        if k in text:
+            if not ctx.bastion and not ctx.ep.get("registry"):
+                raise Abort("Bastion 주소(또는 저장소·레지스트리)가 정해지지 않았습니다: sudo ./install.sh repo")
+            text = text.replace(k, vals[k])
+    return text
+
+
+def sh(cmd, check=True, capture=False, log=None, env=None, quiet=False, input_text=None, timeout=None):
     """Run a command. capture → return stdout; log → tee to file."""
     if not quiet and not capture:
         print("  " + C + "$ " + (cmd if isinstance(cmd, str) else " ".join(cmd)) + X)
     if capture:
         p = subprocess.Popen(cmd, shell=isinstance(cmd, str), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                              universal_newlines=True, env=env, stdin=subprocess.PIPE if input_text else None)
-        out, err = p.communicate(input_text)
+        try:
+            out, err = p.communicate(input_text, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            if check:
+                raise RuntimeError("시간 초과: " + str(cmd))
+            return ""
         if check and p.returncode != 0:
             raise RuntimeError("명령 실패 (" + str(p.returncode) + "): " + str(cmd) + "\n" + err[-1500:])
         return out
@@ -201,6 +322,14 @@ def sh(cmd, check=True, capture=False, log=None, env=None, quiet=False, input_te
     if check and p.returncode != 0:
         raise RuntimeError("명령 실패 (" + str(p.returncode) + "): " + str(cmd) + (" — 로그: " + log if log else ""))
     return p.returncode
+
+
+def quiet_out(cmd, timeout=10):
+    """stdout of a read-only probe command, '' if missing/failing."""
+    try:
+        return sh(cmd, capture=True, check=False, timeout=timeout).strip()
+    except OSError:
+        return ""
 
 
 def os_release():
@@ -243,6 +372,42 @@ def asset_set(c):
     return None
 
 
+def safe_extract(tar_path, dest, strip=None):
+    """Extract with path checks (Python 3.6 has no extraction filter). strip: leading dir to drop.
+    Symlinks/hardlinks are kept only when they stay inside dest; device files are refused."""
+    dest = os.path.abspath(dest)
+
+    def inside(p):
+        p = os.path.abspath(p)
+        return p == dest or p.startswith(dest + os.sep)
+
+    def stripped(name):
+        if not strip:
+            return name
+        if name in (strip, strip + "/") or not name.startswith(strip + "/"):
+            return None
+        return name[len(strip) + 1:]
+    with tarfile.open(tar_path) as tf:
+        members = []
+        for m in tf.getmembers():
+            name = stripped(m.name)
+            if name is None:
+                continue
+            target = os.path.join(dest, name)
+            if not inside(target) or m.isdev():
+                raise Abort("번들 압축 파일에 허용되지 않는 항목이 있습니다: " + m.name)
+            if m.issym() and not inside(os.path.join(os.path.dirname(target), m.linkname)):
+                continue
+            if m.islnk():
+                ln = stripped(m.linkname)
+                if ln is None or not inside(os.path.join(dest, ln)):
+                    continue
+                m.linkname = ln
+            m.name = name
+            members.append(m)
+        tf.extractall(dest, members=members)
+
+
 # --------------------------------------------------------------------------- 1. verify
 def cmd_verify(ctx):
     title("1. 번들 무결성 검증 (SHA256SUMS)")
@@ -272,45 +437,360 @@ def cmd_verify(ctx):
     ctx.mark(None, "verified")
 
 
-# --------------------------------------------------------------------------- 2. Bastion repo/registry
-def detect_runtime(ctx, bootstrap=True):
-    if ctx.rt:
-        return ctx.rt
-    for rt in ("podman", "docker"):
-        if shutil.which(rt):
-            if rt == "docker" and subprocess.call(["docker", "info"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) != 0:
-                continue
-            ctx.rt = rt
-            return rt
-    if not bootstrap or BUNDLE["mode"] != "airgap":
-        raise Abort("podman 또는 docker가 필요합니다")
+# --------------------------------------------------------------------------- 2. Deploy Node environment check
+def bundle_asset_bytes():
+    total = 0
+    for line in open(bpath("SHA256SUMS")):
+        rel = line.rstrip("\n").split("  ", 1)[-1]
+        if rel.startswith("assets/"):
+            try:
+                total += os.path.getsize(bpath(rel))
+            except OSError:
+                pass
+    return total
+
+
+def existing_parent(path):
+    while path and not os.path.exists(path):
+        path = os.path.dirname(path)
+    return path or "/"
+
+
+def gib(n):
+    return "%.1fGiB" % (n / 1024.0 ** 3)
+
+
+def port_in_use(port, host="127.0.0.1"):
+    try:
+        socket.create_connection((host, port), timeout=2).close()
+        return True
+    except (socket.error, socket.timeout):
+        return False
+
+
+def port_owner(port):
+    out = quiet_out("ss -ltnpH 'sport = :%d' 2>/dev/null" % port)
+    m = re.search(r'users:\(\("([^"]+)"', out)
+    return m.group(1) if m else (out.split("\n")[0][:60] if out else "")
+
+
+def http_code(url, timeout=5):
+    out = quiet_out(["curl", "-sk", "-o", "/dev/null", "-m", str(timeout), "-w", "%{http_code}", url], timeout=timeout + 3)
+    return out or "000"
+
+
+def http_get(url, timeout=5):
+    return quiet_out(["curl", "-sfk", "-m", str(timeout), url], timeout=timeout + 3)
+
+
+def known_node_ips(ctx):
+    return [n["ip"] for cs in ctx.state["clusters"].values() for n in cs["nodes"] if n.get("ip")]
+
+
+def cmd_env(ctx):
+    title("2. Deploy Node 환경 점검")
+    res = []
+
+    def add(cat, item, status, detail):
+        res.append({"category": cat, "item": item, "status": status, "detail": detail})
+
+    osr = os_release()
+    add("OS", "배포판", "ok", "%s · kernel %s" % (osr.get("PRETTY_NAME", "?"), os.uname()[2]))
     key = local_os_key()
-    repo = next((r for r in BUNDLE["os_repos"] if r["key"] == key), None)
-    if not repo:
-        raise Abort("컨테이너 런타임이 없고, 이 Bastion OS(%s)용 오프라인 저장소가 번들에 없습니다. podman을 먼저 설치하세요." % key)
-    warn("컨테이너 런타임이 없어 번들의 오프라인 저장소에서 podman을 설치합니다 (%s)" % key)
-    if not yes("podman을 설치할까요?", True):
-        raise Abort("podman이 필요합니다")
-    path = extract_os_repo(ctx, repo)
-    if repo["format"] == "deb":
-        lst = os.path.join(ctx.work, "playce-local.list")
-        open(lst, "w").write("deb [trusted=yes] file:%s ./\n" % path)
-        opts = "-o Dir::Etc::SourceList=%s -o Dir::Etc::SourceParts=/dev/null" % lst
-        sh("apt-get %s update" % opts)
-        sh("DEBIAN_FRONTEND=noninteractive apt-get %s install -y --no-install-recommends podman" % opts)
+    if BUNDLE["mode"] == "airgap":
+        have = [r["key"] for r in BUNDLE["os_repos"]]
+        add("OS", "로컬 OS 저장소", "ok" if key in have else "warn",
+            ("번들에 %s 저장소 포함 (유틸리티·podman 오프라인 설치)" % key) if key in have
+            else "번들에 이 OS(%s) 저장소 없음 (포함: %s) — 기존 Docker/Podman·유틸리티 필요" % (key, ", ".join(have) or "없음"))
+    # resources
+    cpu = os.cpu_count() or 0
+    add("자원", "CPU 코어", "ok" if cpu >= 4 else "warn" if cpu >= 2 else "fail", "%d core (권장 4 이상)" % cpu)
+    mem = 0
+    try:
+        for line in open("/proc/meminfo"):
+            if line.startswith("MemTotal:"):
+                mem = int(line.split()[1]) * 1024
+    except IOError:
+        pass
+    add("자원", "메모리", "ok" if mem >= 8 * 1024 ** 3 else "warn" if mem >= 4 * 1024 ** 3 else "fail",
+        "%s (권장 8GiB 이상)" % gib(mem))
+    need = int(bundle_asset_bytes() * 2.2) + 5 * 1024 ** 3
+    where = existing_parent(ctx.p.base)
+    stv = os.statvfs(where)
+    free = stv.f_bavail * stv.f_frsize
+    add("자원", "디스크", "ok" if free >= need * 1.2 else "warn" if free >= need else "fail",
+        "%s 여유 %s · 필요 약 %s (저장소 압축 해제 + 레지스트리)" % (where, gib(free), gib(need)))
+    # network
+    addrs = []
+    for line in quiet_out("ip -o -4 addr show 2>/dev/null").splitlines():
+        f = line.split()
+        if len(f) >= 4 and f[1] != "lo":
+            addrs.append("%s %s" % (f[1], f[3]))
+    add("네트워크", "인터페이스·IP", "ok" if addrs else "fail", ", ".join(addrs) or "IPv4 주소가 있는 인터페이스 없음")
+    dr = quiet_out("ip route show default 2>/dev/null")
+    add("네트워크", "기본 경로", "ok" if dr else "warn", dr.split("\n")[0] if dr else "기본 경로 없음 (Air-gap 망 분리면 정상일 수 있음 — 노드 경로 확인)")
+    for ip in known_node_ips(ctx)[:30]:
+        out = quiet_out("ip route get %s 2>/dev/null" % ip)
+        m = re.search(r"dev (\S+).*?src (\S+)", out)
+        add("네트워크", "노드 경로 %s" % ip, "ok" if m else "fail", ("dev %s · src %s" % m.groups()) if m else "경로 없음")
+    if ctx.bastion and BUNDLE["mode"] == "airgap":
+        mine = local_ips()
+        if valid_ip(ctx.bastion) is None and ctx.bastion not in mine:
+            add("네트워크", "Bastion 주소", "warn", "%s 는 이 서버의 IP가 아닙니다 (NAT/VIP면 정상) · 이 서버: %s" % (ctx.bastion, ", ".join(mine)))
+    # DNS
+    ns = []
+    try:
+        ns = [l.split()[1] for l in open("/etc/resolv.conf") if l.startswith("nameserver") and len(l.split()) > 1]
+    except IOError:
+        pass
+    add("DNS", "nameserver", "ok" if ns else "warn", ", ".join(ns) or "/etc/resolv.conf 에 nameserver 없음")
+    hn = socket.gethostname()
+    res_h = quiet_out(["getent", "hosts", hn], timeout=6)
+    add("DNS", "hostname 해석", "ok" if res_h else "warn", (hn + " → " + res_h.split()[0]) if res_h else "%s 해석 실패 — /etc/hosts 등록 권장" % hn)
+    # time
+    sync = quiet_out(["timedatectl", "show", "-p", "NTPSynchronized", "--value"])
+    tz = quiet_out(["timedatectl", "show", "-p", "Timezone", "--value"])
+    src = quiet_out("chronyc -n sources 2>/dev/null | awk '/^\\^\\*/{print $2}'")
+    add("시간", "NTP 동기화", "ok" if sync == "yes" else "warn",
+        ("동기화됨" if sync == "yes" else "미동기화/확인 불가") + (" · 소스 %s" % src if src else "") + (" · TZ %s" % tz if tz else "") +
+        " · " + datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+    # security
+    se = quiet_out(["getenforce"])
+    if se:
+        add("보안", "SELinux", "ok", se + (" (컨테이너는 label=disable로 실행)" if se == "Enforcing" else ""))
+    fw = "firewalld" if quiet_out(["systemctl", "is-active", "firewalld"]) == "active" else \
+        "ufw" if "Status: active" in quiet_out(["ufw", "status"]) else ""
+    add("보안", "방화벽", "warn" if fw else "ok", ("%s 활성 — 저장소·레지스트리 포트 개방 필요 (구성 단계에서 제안)" % fw) if fw else "비활성")
+    # ports / runtime / tools
+    for label, port in (("파일 저장소", ctx.ep.get("files_port") or BUNDLE["ports"]["files"]),
+                        ("레지스트리", ctx.ep.get("registry_port") or BUNDLE["ports"]["registry"])):
+        if port_in_use(port):
+            add("포트", "%s :%d" % (label, port), "warn", "사용 중 (%s) — 구성 단계에서 재사용 또는 다른 포트 선택" % (port_owner(port) or "확인 불가"))
+        else:
+            add("포트", "%s :%d" % (label, port), "ok", "사용 가능")
+    rts = []
+    if shutil.which("docker"):
+        rts.append("docker " + (quiet_out(["docker", "version", "--format", "{{.Server.Version}}"]) or "(데몬 중지)"))
+    if shutil.which("podman"):
+        rts.append("podman " + quiet_out(["podman", "version", "--format", "{{.Client.Version}}"]))
+    add("런타임", "컨테이너 런타임", "ok" if rts else "warn", ", ".join(rts) or "없음 — 로컬 저장소에서 podman 설치")
+    missing = [t for t in ("tar", "ssh", "ssh-keygen", "ssh-copy-id", "curl", "ping", "ip", "ss") if not shutil.which(t)]
+    add("도구", "필수 명령", "ok" if not missing else "warn", "모두 있음" if not missing else "없음: " + ", ".join(missing))
+    add("도구", "Python", "ok", sys.version.split()[0])
+    rows = []
+    for r in res:
+        mark = (G + "OK" + X) if r["status"] == "ok" else (Y + "경고" + X) if r["status"] == "warn" else (R + "실패" + X)
+        rows.append([r["category"], r["item"], mark, r["detail"]])
+    table(rows, ["구분", "항목", "결과", "내용"])
+    if ctx.persist:
+        path = ctx.logfile("env-check").replace(".log", ".json")
+        json.dump({"checked_at": datetime.datetime.now().isoformat(), "results": res}, open(path, "w"), indent=2, ensure_ascii=False)
+        print("  결과 저장: " + path)
+    fails = [r for r in res if r["status"] == "fail"]
+    warns = [r for r in res if r["status"] == "warn"]
+    ctx.state["env_check"] = {"fail": len(fails), "warn": len(warns), "at": datetime.datetime.now().isoformat()}
+    ctx.save()
+    if fails:
+        bad("실패 %d건: %s" % (len(fails), ", ".join(r["item"] for r in fails)))
+        if ASSUME_YES or not yes("실패 항목이 있습니다. 그래도 계속할까요?", False):
+            raise Abort("Deploy Node 환경 점검 실패 항목을 해결한 뒤 다시 실행하세요")
+    elif warns:
+        warn("경고 %d건 — 위 내용을 확인하세요" % len(warns))
+        if not yes("계속할까요?", True):
+            raise Abort("사용자 중단")
     else:
-        sh("dnf -y --disablerepo='*' --repofrompath=playce,file://%s --setopt=playce.gpgcheck=0 install podman" % path)
-    ctx.rt = "podman"
-    return "podman"
+        ok("Deploy Node 환경 점검 통과")
+    ctx.mark(None, "env")
+
+
+# --------------------------------------------------------------------------- 3. Deploy Node configuration
+def install_layout(ctx):
+    """Create the /playcecloud layout and install this installer under playcekube/."""
+    for d in ctx.p.layout():
+        if not os.path.isdir(d):
+            os.makedirs(d)
+    src = bpath("installer")
+    for f in os.listdir(src):
+        if f.endswith(".py"):
+            shutil.copy(os.path.join(src, f), os.path.join(ctx.p.installer, f))
+    if os.path.isdir(os.path.join(src, "playbooks")):
+        for f in os.listdir(os.path.join(src, "playbooks")):
+            shutil.copy(os.path.join(src, "playbooks", f), os.path.join(ctx.p.playbooks, f))
+    script = os.path.join(ctx.p.script, "install_playcekube")
+    with open(script, "w") as f:
+        f.write("#!/usr/bin/env bash\n# Playce Kube Deploy Node install script (generated). Bundle %s\n"
+                "export PLAYCE_BUNDLE_DIR=\"${PLAYCE_BUNDLE_DIR:-%s}\"\n"
+                "exec python3 %s --base %s \"$@\"\n"
+                % (BUNDLE["bundle_id"], HERE, os.path.join(ctx.p.installer, "playce_installer.py"), ctx.p.base))
+    os.chmod(script, 0o755)
+    json.dump({"bundle_id": BUNDLE["bundle_id"], "bundle_dir": HERE, "installed_at": datetime.datetime.now().isoformat()},
+              open(os.path.join(ctx.p.pk, "current-bundle.json"), "w"), indent=2)
+    ok("디렉터리 구성: %s (conf · data · playcekube · srcdata · kubespray)" % ctx.p.base)
+    ok("설치 스크립트: " + script)
+    if not os.path.abspath(HERE).startswith(ctx.p.srcdata + os.sep):
+        warn("번들이 원본 보관 경로 밖에 있습니다: %s (표준: %s/<번들>) — 설치에는 지장 없음" % (HERE, ctx.p.srcdata))
 
 
 def extract_os_repo(ctx, repo):
-    dest = os.path.join(ctx.work, "repo")
-    target = os.path.join(dest, "os", repo["key"])
+    target = os.path.join(ctx.p.repo_os, repo["key"])
     if not os.path.isdir(target):
-        with tarfile.open(bpath(repo["path"])) as tf:
-            tf.extractall(dest)
+        safe_extract(bpath(repo["path"]), ctx.p.repos)   # archive holds os/<key>/...
     return target
+
+
+def local_repo(ctx):
+    key = local_os_key()
+    return next((r for r in BUNDLE["os_repos"] if r["key"] == key), None)
+
+
+def pkg_installed(fmt, name):
+    if fmt == "deb":
+        return "install ok installed" in quiet_out(["dpkg-query", "-W", "-f=${Status}", name])
+    return subprocess.call(["rpm", "-q", name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) == 0
+
+
+def apt_local_opts(ctx, path):
+    lst = os.path.join(ctx.p.conf_repo, "playcecloud-local.list")
+    with open(lst, "w") as f:
+        f.write("deb [trusted=yes] file:%s ./\n" % path)
+    return "-o Dir::Etc::SourceList=%s -o Dir::Etc::SourceParts=/dev/null" % lst
+
+
+def record_pins(ctx, pkgs):
+    path = os.path.join(ctx.p.conf_repo, "pinned-packages.txt")
+    cur = set(open(path).read().split()) if os.path.exists(path) else set()
+    with open(path, "w") as f:
+        f.write("\n".join(sorted(cur | set(pkgs))) + "\n")
+
+
+def pin_packages(ctx, fmt, pkgs):
+    """Fix installed versions so later upgrades do not change them."""
+    pkgs = [p for p in pkgs if pkg_installed(fmt, p)]
+    if not pkgs:
+        return
+    if fmt == "deb":
+        sh(["apt-mark", "hold"] + pkgs, capture=True, check=False)
+        ok("버전 고정 (apt-mark hold): " + " ".join(pkgs))
+    else:
+        if subprocess.call("dnf versionlock list >/dev/null 2>&1", shell=True) == 0:
+            sh(["dnf", "versionlock", "add"] + pkgs, capture=True, check=False)
+            ok("버전 고정 (dnf versionlock): " + " ".join(pkgs))
+        else:
+            conf = "/etc/dnf/dnf.conf"
+            text = open(conf).read() if os.path.exists(conf) else "[main]\n"
+            shutil.copy(conf, os.path.join(ctx.p.conf_repo, "dnf.conf.bak-" + datetime.datetime.now().strftime("%Y%m%d%H%M%S"))) \
+                if os.path.exists(conf) else None
+            m = re.search(r"^exclude\s*=\s*(.*)$", text, re.M)
+            have = set(m.group(1).replace(",", " ").split()) if m else set()
+            line = "exclude=" + " ".join(sorted(have | set(pkgs)))
+            text = (text[:m.start()] + line + text[m.end():]) if m else re.sub(r"^\[main\]\s*$", "[main]\n" + line, text, count=1, flags=re.M)
+            open(conf, "w").write(text)
+            ok("버전 고정 (dnf.conf exclude): " + " ".join(pkgs))
+    record_pins(ctx, pkgs)
+
+
+def local_install(ctx, repo, pkgs, pin=True):
+    """Install from the bundle's LOCAL OS repository only (never the distro's default repositories)."""
+    path = extract_os_repo(ctx, repo)
+    if repo["format"] == "deb":
+        opts = apt_local_opts(ctx, path)
+        sh("apt-get %s update" % opts)
+        sh("DEBIAN_FRONTEND=noninteractive apt-get %s install -y --no-install-recommends %s" % (opts, " ".join(pkgs)))
+    else:
+        if os.path.exists("/etc/yum.repos.d/playcecloud-local.repo"):
+            sh("dnf -y --disablerepo='*' --enablerepo=playcecloud-local install %s" % " ".join(pkgs))
+        else:
+            sh("dnf -y --disablerepo='*' --repofrompath=playcecloud-tmp,file://%s --setopt=playcecloud-tmp.gpgcheck=0 install %s"
+               % (path, " ".join(pkgs)))
+    if pin:
+        pin_packages(ctx, repo["format"], pkgs)
+
+
+def configure_local_repo(ctx, repo, disable_others):
+    path = extract_os_repo(ctx, repo)
+    backup = os.path.join(ctx.p.conf_repo, "os-backup-" + datetime.datetime.now().strftime("%Y%m%d%H%M%S"))
+    moved = []
+    if repo["format"] == "deb":
+        if disable_others:
+            os.makedirs(backup)
+            for f in ["/etc/apt/sources.list"] + [os.path.join("/etc/apt/sources.list.d", x) for x in
+                                                  (os.listdir("/etc/apt/sources.list.d") if os.path.isdir("/etc/apt/sources.list.d") else [])]:
+                if os.path.isfile(f) and os.path.basename(f) not in ("playcecloud-local.list",):
+                    shutil.move(f, os.path.join(backup, os.path.basename(f)))
+                    moved.append(f)
+        open("/etc/apt/sources.list.d/playcecloud-local.list", "w").write("deb [trusted=yes] file:%s ./\n" % path)
+        if os.path.isdir("/etc/apt/preferences.d"):
+            open("/etc/apt/preferences.d/playcecloud-local", "w").write(
+                "# Playce Cloud: prefer the local repository\nPackage: *\nPin: origin \"\"\nPin-Priority: 990\n")
+        sh("apt-get %s update" % apt_local_opts(ctx, path), check=False)
+    else:
+        if disable_others:
+            os.makedirs(backup)
+            for x in os.listdir("/etc/yum.repos.d"):
+                f = os.path.join("/etc/yum.repos.d", x)
+                if x.endswith(".repo") and x != "playcecloud-local.repo":
+                    shutil.move(f, os.path.join(backup, x))
+                    moved.append(f)
+        open("/etc/yum.repos.d/playcecloud-local.repo", "w").write(
+            "[playcecloud-local]\nname=Playce Cloud local repository (%s)\nbaseurl=file://%s\nenabled=1\ngpgcheck=0\n"
+            "priority=1\nmodule_hotfixes=1\n" % (repo["key"], path))
+        sh("dnf -y --disablerepo='*' --enablerepo=playcecloud-local makecache", check=False)
+    ctx.state["local_repo"] = {"key": repo["key"], "format": repo["format"], "path": path,
+                               "backup": backup if moved else None, "disabled": moved}
+    ctx.save()
+    ok("기본 OS 저장소 = 로컬 저장소 %s" % path + (" · 기존 설정 %d개 보관: %s" % (len(moved), backup) if moved else ""))
+
+
+def setup_local_repo(ctx):
+    repo = local_repo(ctx)
+    if not repo:
+        warn("이 Deploy Node OS(%s)용 로컬 저장소가 번들에 없습니다 — 유틸리티 설치를 건너뜁니다 (기본 저장소는 사용하지 않음)" % local_os_key())
+        return None
+    title("3-1. 로컬 OS 저장소 · 유틸리티 (버전 고정)")
+    if not ctx.state.get("local_repo") or yes("로컬 저장소 설정을 다시 할까요?", False):
+        print("  Deploy Node의 유틸리티는 기본(인터넷/사내) 저장소가 아니라 번들의 로컬 저장소에서 설치합니다.")
+        if yes("Deploy Node의 기본 OS 저장소를 로컬 저장소(%s)로 설정할까요?" % os.path.join(ctx.p.repo_os, repo["key"]), True):
+            configure_local_repo(ctx, repo, yes("기존 OS 저장소 설정을 비활성화(보관)할까요? (Air-gap에서 접근 불가한 저장소로 인한 오류 방지)",
+                                                BUNDLE["mode"] == "airgap"))
+    avail = set(repo.get("available") or repo.get("packages") or [])
+    missing = [p for p in DEPLOY_UTILS[repo["format"]] if p in avail and not pkg_installed(repo["format"], p)]
+    if missing:
+        print("  설치할 유틸리티 (로컬 저장소, 설치 후 버전 고정): " + " ".join(missing))
+        if yes("설치할까요?", True):
+            local_install(ctx, repo, missing)
+    else:
+        ok("필요한 유틸리티가 이미 설치되어 있습니다")
+    return repo
+
+
+def detect_runtime(ctx, bootstrap=True):
+    """Use an existing Docker/Podman; only when none exists install podman from the local repository."""
+    if ctx.rt:
+        return ctx.rt
+    if shutil.which("docker"):
+        if subprocess.call(["docker", "info"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) == 0:
+            ctx.rt = "docker"
+            return ctx.rt
+        if bootstrap and not ASSUME_YES and shutil.which("systemctl") and yes("Docker가 설치되어 있지만 실행 중이 아닙니다. 시작할까요?", True):
+            sh(["systemctl", "enable", "--now", "docker"], check=False)
+            if subprocess.call(["docker", "info"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) == 0:
+                ctx.rt = "docker"
+                return ctx.rt
+    if shutil.which("podman"):
+        ctx.rt = "podman"
+        return ctx.rt
+    if not bootstrap or BUNDLE["mode"] != "airgap":
+        raise Abort("podman 또는 docker가 필요합니다")
+    repo = local_repo(ctx)
+    if not repo or "podman" not in (repo.get("available") or ["podman"]):
+        raise Abort("컨테이너 런타임이 없고, 이 Deploy Node OS(%s)용 오프라인 저장소에 podman이 없습니다. "
+                    "Docker 또는 Podman을 먼저 설치하세요." % local_os_key())
+    warn("컨테이너 런타임이 없어 로컬 저장소에서 podman을 설치합니다 (%s, 버전 고정)" % repo["key"])
+    if not yes("podman을 설치할까요?", True):
+        raise Abort("컨테이너 런타임이 필요합니다")
+    local_install(ctx, repo, ["podman"])
+    ctx.rt = "podman"
+    return "podman"
 
 
 def rt(ctx, args, **kw):
@@ -322,75 +802,380 @@ def running(ctx, name):
     return name in out.split()
 
 
-def cmd_repo(ctx):
-    if BUNDLE["mode"] != "airgap":
-        ok("Online 모드: 저장소·레지스트리 구성 생략")
-        return
-    title("2. Bastion 저장소·레지스트리 구성")
-    ips = sh("hostname -I 2>/dev/null || true", capture=True, check=False).split()
-    print("  이 서버의 IP: " + (", ".join(ips) or "확인 불가"))
-    print("  노드들은 Bastion의 이 주소로 파일 저장소(:%d)와 레지스트리(:%d)에 접속합니다."
-          % (BUNDLE["ports"]["files"], BUNDLE["ports"]["registry"]))
-    host = ask("Bastion 주소 (노드에서 접근 가능한 IP/FQDN)", ctx.bastion, valid_host)
-    if host != ctx.bastion:
-        warn("Bastion 주소가 %s → %s 로 변경됩니다 (오프라인 설정에 반영)" % (ctx.bastion, host))
-        ctx.state["bastion_host"] = host
-        ctx.save()
-    detect_runtime(ctx)
-    ok("컨테이너 런타임: " + ctx.rt)
-    repo = os.path.join(ctx.work, "repo")
-    reg = os.path.join(ctx.work, "registry")
-    for d in (repo, reg):
-        if not os.path.isdir(d):
-            os.makedirs(d)
-    # files + OS repos
+def container_port(ctx, name):
+    out = quiet_out([ctx.rt, "port", name])
+    m = re.search(r":(\d+)\s*$", out.split("\n")[0]) if out else None
+    return int(m.group(1)) if m else None
+
+
+def extract_assets(ctx):
     for s in BUNDLE["asset_sets"]:
-        marker = os.path.join(repo, ".extracted-" + s["dir"].replace("/", "_"))
+        marker = os.path.join(ctx.p.repo_k8s, ".extracted-" + s["dir"].replace("/", "_"))
         if not os.path.exists(marker):
-            print("  파일 저장소 압축 해제: " + s["dir"])
-            with tarfile.open(bpath(s["files"]["offline-files"])) as tf:
-                tf.extractall(repo)
+            print("  설치 파일 압축 해제 → %s  (%s)" % (ctx.p.repo_k8s, s["dir"]))
+            safe_extract(bpath(s["files"]["offline-files"]), ctx.p.repo_k8s, strip="offline-files")
             open(marker, "w").write("ok")
     for r in BUNDLE["os_repos"]:
         extract_os_repo(ctx, r)
-        ok("OS 패키지 저장소: /os/%s (%s)" % (r["key"], r["format"]))
-    open(os.path.join(repo, "healthz"), "w").write("playce-repo-ok\n")
-    infra = BUNDLE["asset_sets"][0]
-    rt(ctx, ["load", "-i", bpath(infra["files"]["infra-images"])], quiet=True)
-    sec = ["--security-opt", "label=disable"]
-    if running(ctx, "playce-files"):
-        rt(ctx, ["rm", "-f", "playce-files"], capture=True, check=False)
-    rt(ctx, ["run", "-d", "--name", "playce-files", "--restart=always"] + sec +
-       ["-p", "%d:80" % BUNDLE["ports"]["files"], "-v", repo + ":/usr/share/nginx/html:ro", infra["infra_images"]["nginx"]], capture=True)
-    ok("파일·OS 저장소 기동: http://%s:%d/" % (ctx.bastion, BUNDLE["ports"]["files"]))
-    if not running(ctx, "playce-registry"):
-        rt(ctx, ["rm", "-f", "playce-registry"], capture=True, check=False)
-        rt(ctx, ["run", "-d", "--name", "playce-registry", "--restart=always"] + sec +
-           ["-p", "%d:5000" % BUNDLE["ports"]["registry"], "-v", reg + ":/var/lib/registry", infra["infra_images"]["registry"]], capture=True)
-    ok("이미지 레지스트리 기동: %s:%d" % (ctx.bastion, BUNDLE["ports"]["registry"]))
-    pushed = set(ctx.state.get("pushed_images", []))
+        ok("OS 패키지 저장소: %s (%s)" % (os.path.join(ctx.p.repo_os, r["key"]), r["format"]))
+    open(os.path.join(ctx.p.repos, "healthz"), "w").write("playce-repo-ok\n")
+    meta_path = os.path.join(ctx.p.repos, "playce-repo.json")
+    meta = json.load(open(meta_path)) if os.path.exists(meta_path) else {"bundles": []}
+    if BUNDLE["bundle_id"] not in meta["bundles"]:
+        meta["bundles"].append(BUNDLE["bundle_id"])
+    meta["updated_at"] = datetime.datetime.now().isoformat()
+    json.dump(meta, open(meta_path, "w"), indent=2)
+
+
+def ask_port(label, default):
+    return int(ask("%s 포트" % label, default, lambda v: None if v.isdigit() and 0 < int(v) < 65536 else "1~65535"))
+
+
+NGINX_CONF = """# Playce Cloud file repository (generated by playce_installer)
+server {
+    listen 80;
+    server_name _;
+    root /usr/share/nginx/html;
+    autoindex on;
+    autoindex_exact_size off;
+    sendfile on;
+    tcp_nopush on;
+    location / { try_files $uri $uri/ =404; }
+}
+"""
+
+REGISTRY_CONF = """# Playce Cloud registry (generated by playce_installer)
+version: 0.1
+log:
+  fields:
+    service: registry
+storage:
+  filesystem:
+    rootdirectory: /var/lib/registry
+  delete:
+    enabled: true
+http:
+  addr: :5000
+  headers:
+    X-Content-Type-Options: [nosniff]
+health:
+  storagedriver:
+    enabled: true
+    interval: 10s
+    threshold: 3
+"""
+
+
+def setup_repository(ctx):
+    title("3-3. 파일·OS 저장소")
+    ep = ctx.ep
+    print("  1) 이 Deploy Node에 구성 (nginx 컨테이너, 웹 루트 %s, 설정 %s)" % (ctx.p.repos, ctx.p.conf_repo))
+    print("  2) 기존 저장소 사용 (이미 운영 중인 HTTP 저장소)")
+    choice = ask("선택", "2" if ep.get("repo_mode") == "external" else "1", lambda v: None if v in ("1", "2") else "1 또는 2")
+    if choice == "1":
+        port = ep.get("files_port") or BUNDLE["ports"]["files"]
+        while True:
+            mine = running(ctx, "playce-repository") and container_port(ctx, "playce-repository") == port
+            if mine or not port_in_use(port):
+                break
+            meta = http_get("http://127.0.0.1:%d/playce-repo.json" % port)
+            if http_get("http://127.0.0.1:%d/healthz" % port) == "playce-repo-ok":
+                ok("포트 %d 에서 Playce 저장소가 이미 동작 중입니다%s" % (port, " (이 번들 포함)" if BUNDLE["bundle_id"] in meta else ""))
+                if yes("이 저장소를 그대로 사용할까요? (웹 루트가 %s 인지 확인)" % ctx.p.repos, True):
+                    ep.update(repo_mode="existing-local", files_base="http://%s:%d" % (ctx.bastion, port), files_port=port)
+                    ctx.save()
+                    return verify_repository(ctx)
+            warn("포트 %d 은(는) 다른 서비스가 사용 중입니다: %s" % (port, port_owner(port) or "확인 불가"))
+            v = ask("p=다른 포트 사용, e=그 서비스를 기존 저장소로 사용, q=중단", "p")
+            if v == "q":
+                raise Abort("사용자 중단")
+            if v == "e":
+                return external_repository(ctx, "http://%s:%d" % (ctx.bastion, port))
+            port = ask_port("파일 저장소", port + 1)
+        conf = os.path.join(ctx.p.conf_repo, "default.conf")
+        open(conf, "w").write(NGINX_CONF)
+        infra = BUNDLE["asset_sets"][0]
+        load_infra(ctx)
+        for old in ("playce-repository", "playce-files"):
+            rt(ctx, ["rm", "-f", old], capture=True, check=False)
+        rt(ctx, ["run", "-d", "--name", "playce-repository", "--restart=always", "--security-opt", "label=disable",
+                 "-p", "%d:80" % port, "-v", ctx.p.repos + ":/usr/share/nginx/html:ro",
+                 "-v", conf + ":/etc/nginx/conf.d/default.conf:ro", infra["infra_images"]["nginx"]], capture=True)
+        ep.update(repo_mode="local", files_base="http://%s:%d" % (ctx.bastion, port), files_port=port)
+        ctx.save()
+        time.sleep(1)
+        if http_get("http://127.0.0.1:%d/healthz" % port) != "playce-repo-ok":
+            warn("저장소 응답 확인 실패 — '%s logs playce-repository' 로 확인하세요" % ctx.rt)
+        ok("파일·OS 저장소: %s/  (웹 루트 %s)" % (ctx.files_base(), ctx.p.repos))
+        return True
+    return external_repository(ctx, ep.get("files_base") if ep.get("repo_mode") == "external" else None)
+
+
+def external_repository(ctx, default):
+    url = ask("기존 저장소 URL (예: http://10.0.0.7:8080 또는 http://repo.example.com/playcecloud)", default,
+              lambda v: None if re.match(r"^https?://[^\s/]+(/\S*)?$", v) else "http(s)://호스트[:포트][/경로]").rstrip("/")
+    ctx.ep.update(repo_mode="external", files_base=url, files_port=None)
+    ctx.save()
+    print("  이 저장소에는 %s 의 내용이 같은 구조로 있어야 합니다 (kubernetes/, os/, healthz, playce-repo.json)." % ctx.p.repos)
+    print("  예) rsync -a %s/ <저장소 서버>:<웹 루트>/" % ctx.p.repos)
+    return verify_repository(ctx)
+
+
+def verify_repository(ctx):
+    while True:
+        meta = http_get(ctx.files_base() + "/playce-repo.json")
+        if BUNDLE["bundle_id"] in meta:
+            ok("저장소 확인: %s (이 번들의 파일 포함)" % ctx.files_base())
+            return True
+        warn("저장소 %s 에서 이 번들(%s)의 파일을 확인하지 못했습니다" % (ctx.files_base(), BUNDLE["bundle_id"]))
+        if ASSUME_YES:
+            raise Abort("저장소 확인 실패: " + ctx.files_base())
+        v = ask("r=다시 확인, s=확인 없이 진행, c=이 Deploy Node에 구성, q=중단", "r")
+        if v == "s":
+            warn("저장소 확인 없이 진행합니다 — 노드 준비/설치 단계에서 실패할 수 있습니다")
+            return False
+        if v == "c":
+            ctx.ep["repo_mode"] = "local"
+            ctx.save()
+            return setup_repository(ctx)
+        if v == "q":
+            raise Abort("사용자 중단")
+
+
+def load_infra(ctx):
+    if ctx.state.get("infra_loaded"):
+        return
+    rt(ctx, ["load", "-i", bpath(BUNDLE["asset_sets"][0]["files"]["infra-images"])], capture=True)
+    ctx.state["infra_loaded"] = True
+    ctx.save()
+
+
+def setup_registry(ctx):
+    title("3-4. 이미지 레지스트리")
+    ep = ctx.ep
+    print("  1) 이 Deploy Node에 구성 (registry 컨테이너, 데이터 %s, 설정 %s)" % (ctx.p.data_registry, ctx.p.conf_registry))
+    print("  2) 기존 레지스트리 사용 (Harbor / registry 등)")
+    choice = ask("선택", "2" if ep.get("registry_mode") == "external" else "1", lambda v: None if v in ("1", "2") else "1 또는 2")
+    if choice == "2":
+        return external_registry(ctx)
+    port = ep.get("registry_port") or BUNDLE["ports"]["registry"]
+    while True:
+        mine = running(ctx, "playce-registry") and container_port(ctx, "playce-registry") == port
+        if mine:
+            ok("기존 playce-registry 컨테이너 사용 (:%d)" % port)
+            ep.update(registry_mode="local", registry="%s:%d" % (ctx.bastion, port), registry_scheme="http",
+                      registry_project="", push_host="localhost:%d" % port, registry_port=port)
+            ctx.save()
+            return True
+        if not port_in_use(port):
+            break
+        code = http_code("http://127.0.0.1:%d/v2/" % port)
+        if code in ("200", "401"):
+            ok("포트 %d 에서 레지스트리가 이미 동작 중입니다 (/v2/ → %s)" % (port, code))
+            if yes("이 레지스트리를 그대로 사용할까요?", True):
+                ep.update(registry_mode="existing-local", registry="%s:%d" % (ctx.bastion, port), registry_scheme="http",
+                          registry_project="", push_host="localhost:%d" % port, registry_port=port)
+                ctx.save()
+                return True
+        warn("포트 %d 은(는) 다른 서비스가 사용 중입니다: %s" % (port, port_owner(port) or "확인 불가"))
+        v = ask("p=다른 포트 사용, e=기존 레지스트리 주소 입력, q=중단", "p")
+        if v == "q":
+            raise Abort("사용자 중단")
+        if v == "e":
+            return external_registry(ctx)
+        port = ask_port("레지스트리", port + 1)
+    conf = os.path.join(ctx.p.conf_registry, "config.yml")
+    open(conf, "w").write(REGISTRY_CONF)
+    load_infra(ctx)
+    rt(ctx, ["rm", "-f", "playce-registry"], capture=True, check=False)
+    rt(ctx, ["run", "-d", "--name", "playce-registry", "--restart=always", "--security-opt", "label=disable",
+             "-p", "%d:5000" % port, "-v", ctx.p.data_registry + ":/var/lib/registry",
+             "-v", conf + ":/etc/docker/registry/config.yml:ro", BUNDLE["asset_sets"][0]["infra_images"]["registry"]], capture=True)
+    ep.update(registry_mode="local", registry="%s:%d" % (ctx.bastion, port), registry_scheme="http",
+              registry_project="", push_host="localhost:%d" % port, registry_port=port)
+    ctx.save()
+    ok("이미지 레지스트리: %s  (데이터 %s)" % (ctx.registry_hostport(), ctx.p.data_registry))
+    return True
+
+
+def docker_insecure_ok(hostport):
+    try:
+        d = json.load(open("/etc/docker/daemon.json"))
+    except (IOError, ValueError):
+        d = {}
+    return hostport in (d.get("insecure-registries") or []), d
+
+
+def external_registry(ctx):
+    ep = ctx.ep
+    hp = ask("레지스트리 주소 (host:port)", ep.get("registry") if ep.get("registry_mode") == "external" else None,
+             lambda v: None if re.match(r"^[A-Za-z0-9.-]+(:\d+)?$", v) else "host 또는 host:port")
+    scheme = ask("프로토콜 (http/https)", ep.get("registry_scheme") or "https", lambda v: None if v in ("http", "https") else "http 또는 https")
+    proj = ask("프로젝트/경로 (Harbor 프로젝트 등, 없으면 Enter)", ep.get("registry_project") or "").strip("/")
+    while True:
+        code = http_code("%s://%s/v2/" % (scheme, hp))
+        if code in ("200", "401"):
+            break
+        bad("%s://%s/v2/ 응답 없음 (HTTP %s)" % (scheme, hp, code))
+        v = ask("r=다시 확인, q=중단", "r")
+        if v == "q":
+            raise Abort("사용자 중단")
+    if code == "401":
+        warn("인증이 필요한 레지스트리입니다. 이미지 등록 전에 이 서버에서 직접 로그인해 두세요:  %s login %s" % (ctx.rt, hp))
+        warn("노드가 이미지를 받으려면 익명 pull 허용이 필요합니다 (아니면 containerd 인증을 별도로 설정)")
+        if not yes("로그인을 마쳤습니까?", True):
+            raise Abort("레지스트리 로그인 후 다시 실행하세요")
+    if ctx.rt == "docker" and scheme == "http":
+        okk, d = docker_insecure_ok(hp)
+        if not okk:
+            warn("Docker가 http 레지스트리 %s 에 push하려면 /etc/docker/daemon.json 의 insecure-registries 등록이 필요합니다" % hp)
+            if yes("등록하고 Docker를 재시작할까요? (기존 파일은 백업)", False):
+                if os.path.exists("/etc/docker/daemon.json"):
+                    shutil.copy("/etc/docker/daemon.json", os.path.join(ctx.p.conf_registry, "daemon.json.bak-" +
+                                                                         datetime.datetime.now().strftime("%Y%m%d%H%M%S")))
+                d["insecure-registries"] = sorted(set((d.get("insecure-registries") or []) + [hp]))
+                json.dump(d, open("/etc/docker/daemon.json", "w"), indent=2)
+                sh(["systemctl", "restart", "docker"])
+    ep.update(registry_mode="external", registry=hp, registry_scheme=scheme, registry_project=proj, push_host=hp,
+              registry_port=None)
+    ctx.save()
+    ok("기존 레지스트리 사용: %s://%s%s" % (scheme, hp, "/" + proj if proj else ""))
+    return True
+
+
+def push_images(ctx):
+    target = ctx.ep.get("push_host") or "localhost:%d" % BUNDLE["ports"]["registry"]
+    proj = (ctx.ep.get("registry_project") or "").strip("/")
+    dest = target + ("/" + proj if proj else "")
+    pushed_all = ctx.state.setdefault("pushed", {})
+    pushed = set(pushed_all.get(dest, []))
     for s in BUNDLE["asset_sets"]:
         todo = [i for i in s["images"] if i not in pushed]
         if not todo:
-            ok("이미지 등록 완료 상태 (%s)" % s["dir"])
+            ok("이미지 등록 완료 상태 (%s → %s)" % (s["dir"], dest))
             continue
         print("  클러스터 이미지 로드: " + s["dir"])
         rt(ctx, ["load", "-i", bpath(s["files"]["cluster-images"])], capture=True)
         for n, img in enumerate(todo, 1):
-            dst = "localhost:%d/%s" % (BUNDLE["ports"]["registry"], strip_registry(img))
+            dst = "%s/%s" % (dest, strip_registry(img))
             rt(ctx, ["tag", img, dst], capture=True)
             push = ["push", "--tls-verify=false", dst] if ctx.rt == "podman" else ["push", dst]
             rt(ctx, push, capture=True)
             pushed.add(img)
-            sys.stdout.write("\r  이미지 등록 %d/%d" % (n, len(todo)))
+            sys.stdout.write("\r  이미지 등록 %d/%d → %s" % (n, len(todo), dest))
             sys.stdout.flush()
         print("")
-        ctx.state["pushed_images"] = sorted(pushed)
+        pushed_all[dest] = sorted(pushed)
         ctx.save()
+
+
+def ensure_kubespray(ctx, c):
+    """Put the cluster's Kubespray release at /playcecloud/kubespray (last used); keep inventories."""
+    s = asset_set(c)
+    if not s or "engine-source" not in s["files"]:
+        return None
+    ks, tag = ctx.p.kubespray, s["release"]
+    marker = os.path.join(ks, ".playce-release")
+    cur = open(marker).read().strip() if os.path.exists(marker) else None
+    if cur == tag:
+        return ks
+    tmp = tempfile.mkdtemp(prefix=".kubespray-", dir=ctx.p.base)
+    try:
+        with tarfile.open(bpath(s["files"]["engine-source"])) as tf:
+            top = next(m.name.split("/")[0] for m in tf.getmembers() if m.name and not m.name.startswith("/"))
+        safe_extract(bpath(s["files"]["engine-source"]), tmp, strip=top)
+        if os.path.isdir(ks):
+            backup = ctx.p.base + "/kubespray-%s-%s" % (cur or "pre", datetime.datetime.now().strftime("%Y%m%d%H%M%S"))
+            os.rename(ks, backup)
+            inv_old = os.path.join(backup, "inventory")
+            if os.path.isdir(inv_old):
+                for n in os.listdir(inv_old):
+                    if n not in ("sample", "local") and not os.path.exists(os.path.join(tmp, "inventory", n)):
+                        shutil.copytree(os.path.join(inv_old, n), os.path.join(tmp, "inventory", n), symlinks=True)
+            if cur:
+                ok("이전 Kubespray(%s)는 %s 에 보관" % (cur, backup))
+            else:
+                shutil.rmtree(backup, ignore_errors=True)
+        os.rename(tmp, ks)
+        open(marker, "w").write(tag + "\n")
+        ok("Kubespray %s → %s" % (tag, ks))
+    finally:
+        if os.path.isdir(tmp):
+            shutil.rmtree(tmp, ignore_errors=True)
+    return ks
+
+
+def open_firewall(ctx):
+    ports = [p for p in (ctx.ep.get("files_port"), ctx.ep.get("registry_port")) if p]
+    if not ports:
+        return
+    if quiet_out(["systemctl", "is-active", "firewalld"]) == "active":
+        if yes("firewalld에 포트 %s/tcp를 개방할까요?" % ",".join(map(str, ports)), True):
+            for p in ports:
+                sh(["firewall-cmd", "--permanent", "--add-port=%d/tcp" % p], capture=True, check=False)
+            sh(["firewall-cmd", "--reload"], capture=True, check=False)
+            ok("firewalld 포트 개방: " + ", ".join(map(str, ports)))
+    elif "Status: active" in quiet_out(["ufw", "status"]):
+        if yes("ufw에 포트 %s/tcp를 허용할까요?" % ",".join(map(str, ports)), True):
+            for p in ports:
+                sh(["ufw", "allow", "%d/tcp" % p], capture=True, check=False)
+    else:
+        warn("방화벽 장비가 있다면: 모든 노드 → %s TCP %s 허용 필요" % (ctx.bastion, ", ".join(map(str, ports))))
+
+
+def cmd_repo(ctx):
+    title("3. Deploy Node 구성 (%s)" % ctx.p.base)
+    install_layout(ctx)
+    if BUNDLE["mode"] != "airgap":
+        ok("Online 모드: 저장소·레지스트리 구성 생략")
+        return
+    ask_bastion(ctx, force=True)
+    setup_local_repo(ctx)
+    title("3-2. 컨테이너 런타임")
+    detect_runtime(ctx)
+    ok("컨테이너 런타임: %s (%s)" % (ctx.rt, "기존" if not ctx.state.get("local_repo") or ctx.rt == "docker" else "사용"))
+    extract_assets(ctx)
+    setup_repository(ctx)
+    setup_registry(ctx)
+    push_images(ctx)
+    title("3-5. Kubespray · kubectl")
+    for c in BUNDLE["clusters"][:1]:
+        ensure_kubespray(ctx, c)
     install_kubectl(ctx)
+    open_firewall(ctx)
     ctx.mark(None, "repo")
-    ok("Bastion 구성 완료")
-    warn("방화벽: 모든 노드 → %s TCP %d, %d 허용 필요" % (ctx.bastion, BUNDLE["ports"]["files"], BUNDLE["ports"]["registry"]))
+    ok("Deploy Node 구성 완료 · 저장소 %s · 레지스트리 %s" % (ctx.files_base(), ctx.registry_ref()))
+
+
+def local_ips():
+    out = sh("hostname -I 2>/dev/null || true", capture=True, check=False).split()
+    return [i for i in out if not i.startswith("127.") and ":" not in i] or out
+
+
+def ask_bastion(ctx, force=False):
+    """Bastion address the nodes use for the file repo and registry. Asked on site when the bundle left it blank."""
+    if BUNDLE["mode"] != "airgap" or (ctx.bastion and not force):
+        return ctx.bastion
+    ips = local_ips()
+    print("  이 서버의 IP: " + (", ".join(ips) or "확인 불가"))
+    print("  노드들은 Deploy Node의 이 주소로 파일 저장소와 레지스트리에 접속합니다 (기존 저장소/레지스트리를 쓰면 그 주소).")
+    if not BUNDLE["bastion"]["host"] and not ctx.bastion:
+        warn("번들에 Bastion 주소가 없습니다 — 지금 입력하세요 (기본값: 감지된 IP)")
+    default = ctx.bastion or (ips[0] if ips else None)
+    host = ask("Deploy Node(Bastion) 주소 (노드에서 접근 가능한 IP/FQDN)", default, valid_host)
+    if host != ctx.bastion:
+        old = ctx.bastion
+        if old:
+            warn("Bastion 주소가 %s → %s 로 변경됩니다 (오프라인 설정에 반영)" % (old, host))
+            if ctx.state.get("steps", {}).get("repo"):
+                warn("이미 구성된 노드 저장소 설정은 '노드 준비'를 다시 실행해야 반영됩니다")
+        ctx.state["bastion_host"] = host
+        for k, mode in (("files_base", "repo_mode"), ("registry", "registry_mode")):   # local endpoints follow the Bastion
+            v = ctx.ep.get(k)
+            if v and old and ctx.ep.get(mode) != "external":
+                ctx.ep[k] = v.replace(old, host)
+        ctx.save()
+    return host
 
 
 def strip_registry(img):
@@ -406,7 +1191,7 @@ def install_kubectl(ctx):
     if not vers:
         return
     v, arch = vers[-1], BUNDLE["clusters"][0]["arch"]
-    src = os.path.join(ctx.work, "repo", "offline-files", "dl.k8s.io", "release", "v" + v, "bin", "linux", arch, "kubectl")
+    src = os.path.join(ctx.p.repo_k8s, "dl.k8s.io", "release", "v" + v, "bin", "linux", arch, "kubectl")
     if not os.path.exists(src):
         warn("번들에서 kubectl을 찾지 못했습니다: " + src)
         return
@@ -440,41 +1225,176 @@ def choose_clusters(ctx, arg):
     return out or names
 
 
+def role_label(roles):
+    return ",".join(roles) if roles else "?"
+
+
+def pick_roles(default=None):
+    for i, r in enumerate(ROLE_CHOICES, 1):
+        print("    %d) %s" % (i, role_label(r)))
+    d = str(ROLE_CHOICES.index(default) + 1) if default in ROLE_CHOICES else "2"
+    v = ask("역할 번호", d, lambda x: None if x.isdigit() and 1 <= int(x) <= len(ROLE_CHOICES) else "1~%d" % len(ROLE_CHOICES))
+    return list(ROLE_CHOICES[int(v) - 1])
+
+
+def other_cluster_ips(ctx, name):
+    return set(n["ip"] for cn, cs in ctx.state["clusters"].items() if cn != name for n in cs["nodes"] if n.get("ip"))
+
+
+def ask_node(ctx, name, st, idx, n, label):
+    names = set(x["name"] for i, x in enumerate(st["nodes"]) if i != idx and x.get("name"))
+    ips = set(x["ip"] for i, x in enumerate(st["nodes"]) if i != idx and x.get("ip")) | other_cluster_ips(ctx, name)
+
+    def v_name(v):
+        if not NAME_RE.match(v):
+            return "소문자·숫자·하이픈만 (예: cp-01)"
+        return "이미 사용 중인 이름입니다" if v in names else None
+
+    def v_ip(v):
+        e = valid_ip(v)
+        return e or ("이미 사용 중인 IP입니다 (이 번들의 다른 노드)" if v in ips else None)
+    n["name"] = ask(label + " 이름(hostname)", n.get("name") or None, v_name)
+    n["ip"] = ask(label + " IP (SSH 접속 주소)", n.get("ip") or None, v_ip)
+
+
+def node_errors(ctx, name):
+    st = ctx.state["clusters"][name]
+    errs, names, ips = [], set(), set()
+    others = other_cluster_ips(ctx, name)
+    for i, n in enumerate(st["nodes"], 1):
+        if not n.get("name"):
+            errs.append("%d번 노드 이름 미입력" % i)
+        elif n["name"] in names:
+            errs.append("노드 이름 중복: " + n["name"])
+        if not n.get("ip"):
+            errs.append("%d번 노드 IP 미입력" % i)
+        elif valid_ip(n["ip"]):
+            errs.append(valid_ip(n["ip"]))
+        elif n["ip"] in ips or n["ip"] in others:
+            errs.append("IP 중복: " + n["ip"])
+        names.add(n.get("name"))
+        ips.add(n.get("ip"))
+    cps = [n for n in st["nodes"] if "control-plane" in n["roles"]]
+    if not cps:
+        errs.append("control-plane 노드가 최소 1대 필요합니다")
+    elif len(cps) % 2 == 0:
+        errs.append("control-plane(etcd) %d대: 홀수여야 합니다" % len(cps))
+    if not USER_RE.match(st.get("ssh_user") or ""):
+        errs.append("SSH 사용자 미입력" if not st.get("ssh_user") else "SSH 사용자 형식 오류: " + st["ssh_user"])
+    return errs
+
+
+def design_diff(c, st):
+    d = c.get("design_node_counts") or {}
+    want_cp = d.get("control_plane") or len([n for n in c["nodes"] if "control-plane" in n["roles"]])
+    want_all = sum(d.values()) if d else len(c["nodes"])
+    cp = len([n for n in st["nodes"] if "control-plane" in n["roles"]])
+    if (cp, len(st["nodes"])) != (want_cp, want_all):
+        return "설계(control-plane %d · 전체 %d대)와 다릅니다: control-plane %d · 전체 %d대 (현장 변경)" % (want_cp, want_all, cp, len(st["nodes"]))
+    return None
+
+
+def fill_missing(ctx, name):
+    st = ctx.state["clusters"][name]
+    missing = [i for i, n in enumerate(st["nodes"]) if not n.get("name") or not n.get("ip")]
+    if missing:
+        print("\n  " + B + "노드 정보 입력" + X + " — 번들에 비어 있는 %d대의 이름·IP를 입력합니다" % len(missing))
+        for i in missing:
+            n = st["nodes"][i]
+            ask_node(ctx, name, st, i, n, "  [%d/%d] %s" % (i + 1, len(st["nodes"]), role_label(n["roles"])))
+            ctx.save()
+    if not st.get("ssh_user"):
+        print("\n  " + B + "SSH 계정 입력" + X + " — 모든 노드에 같은 사용자로 접속합니다 (root 또는 비밀번호 없는/있는 sudo 사용자)")
+        st["ssh_user"] = ask("SSH 사용자", None, lambda v: None if USER_RE.match(v) else "소문자로 시작하는 사용자 이름")
+        ctx.save()
+
+
+def ensure_key(st):
+    key = os.path.expanduser(st["ssh_key"])
+    if os.path.isfile(key):
+        return
+    warn("SSH 개인키가 없습니다: " + key)
+    print("    1) 새 키 생성 (ed25519) — 다음 단계에서 노드 비밀번호로 자동 등록할 수 있습니다")
+    print("    2) 다른 키 파일 경로 입력")
+    if ask("선택", "1", lambda v: None if v in ("1", "2") else "1 또는 2") == "1":
+        key = os.path.expanduser("~/.ssh/id_ed25519")
+        if not os.path.exists(key):
+            if not os.path.isdir(os.path.dirname(key)):
+                os.makedirs(os.path.dirname(key), 0o700)
+            sh(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", key])
+        st["ssh_key"] = key
+    else:
+        st["ssh_key"] = ask("SSH 개인키 경로", None, lambda v: None if os.path.isfile(os.path.expanduser(v)) else "파일이 없습니다")
+
+
 def review_settings(ctx, name):
     c, st = cluster_def(name), ctx.state["clusters"][name]
-    title("3a. [%s] 설정 확인" % name)
+    title("3a. [%s] 설정 입력·확인" % name)
     print("  Kubespray %s · Kubernetes %s · %s · CNI %s · OS %s · 설치방식 %s"
           % (c["engine_release"], c.get("kube_version") or "기본", c["arch"], c.get("cni"), c.get("os_key"), BUNDLE["mode"]))
     if c.get("api_endpoint"):
         print("  외부 API 주소: " + c["api_endpoint"])
-    while True:
-        table([[i + 1, n["name"], n["ip"], ",".join(n["roles"])] for i, n in enumerate(st["nodes"])], ["#", "노드", "IP", "역할"])
-        print("  SSH: %s@<IP>  키 %s" % (st["ssh_user"], st["ssh_key"]))
-        if not yes("이 설정으로 진행할까요? (n = 수정)", True):
-            for n in st["nodes"]:
-                n["ip"] = ask("%s IP" % n["name"], n["ip"], valid_ip)
-                n["name"] = ask("%s 이름(hostname)" % n["name"], n["name"],
-                                lambda v: None if NAME_RE.match(v) else "소문자·숫자·하이픈만")
-            st["ssh_user"] = ask("SSH 사용자", st["ssh_user"])
-            st["ssh_key"] = ask("SSH 개인키 경로", st["ssh_key"], lambda v: None if os.path.isfile(os.path.expanduser(v)) else "파일이 없습니다")
-            ips = [n["ip"] for n in st["nodes"]]
-            if len(set(ips)) != len(ips):
-                bad("IP가 중복됩니다")
-                continue
-            ctx.save()
-            continue
-        break
-    key = os.path.expanduser(st["ssh_key"])
-    if not os.path.isfile(key):
-        warn("SSH 키가 없습니다: " + key)
-        if yes("새 SSH 키를 생성할까요? (ed25519)", True):
-            key = os.path.expanduser("~/.ssh/id_ed25519")
-            if not os.path.exists(key):
-                sh(["ssh-keygen", "-t", "ed25519", "-N", "", "-f", key])
-            st["ssh_key"] = key
-        else:
-            st["ssh_key"] = ask("SSH 개인키 경로", st["ssh_key"], lambda v: None if os.path.isfile(os.path.expanduser(v)) else "파일이 없습니다")
+    if BUNDLE["mode"] == "airgap":
+        print("  Bastion: " + (ctx.bastion or "(미입력)"))
+    fill_missing(ctx, name)
+    ensure_key(st)
     ctx.save()
+    while True:
+        print("")
+        table([[i + 1, n.get("name") or "-", n.get("ip") or "-", role_label(n["roles"])] for i, n in enumerate(st["nodes"])],
+              ["#", "노드", "IP", "역할"])
+        print("  SSH: %s@<IP>  키 %s%s" % (st["ssh_user"] or "?", st["ssh_key"],
+                                         "  · sudo 비밀번호 사용" if st.get("become_password") else ""))
+        diff = design_diff(c, st)
+        if diff:
+            warn(diff)
+        errs = node_errors(ctx, name)
+        for e in errs:
+            bad(e)
+        print("  [Enter] 진행   [번호] 노드 수정   a 노드 추가   d 노드 삭제   u SSH 사용자   k SSH 키" +
+              ("   b Bastion 주소" if BUNDLE["mode"] == "airgap" else ""))
+        if ASSUME_YES and errs:
+            raise Abort("입력되지 않았거나 잘못된 설정이 있습니다 (--yes로는 진행 불가): " + "; ".join(errs))
+        v = ask("선택", "")
+        if v == "":
+            if errs:
+                bad("위 항목을 먼저 해결하세요")
+                continue
+            break
+        if v.isdigit() and 1 <= int(v) <= len(st["nodes"]):
+            i = int(v) - 1
+            n = st["nodes"][i]
+            ask_node(ctx, name, st, i, n, "  %d번 노드" % (i + 1))
+            if yes("역할을 변경할까요? (현재 %s)" % role_label(n["roles"]), False):
+                n["roles"] = pick_roles(n["roles"])
+        elif v == "a":
+            n = {"name": "", "ip": "", "roles": pick_roles(["worker"])}
+            ask_node(ctx, name, st, len(st["nodes"]), n, "  새 노드")
+            st["nodes"].append(n)
+        elif v == "d":
+            i = ask("삭제할 노드 번호", None, lambda x: None if x.isdigit() and 1 <= int(x) <= len(st["nodes"]) else "번호 확인")
+            n = st["nodes"][int(i) - 1]
+            if yes("%s(%s)를 목록에서 삭제할까요?" % (n.get("name") or "-", n.get("ip") or "-"), False):
+                st["nodes"].pop(int(i) - 1)
+        elif v == "u":
+            st["ssh_user"] = ask("SSH 사용자", st["ssh_user"] or None, lambda x: None if USER_RE.match(x) else "소문자로 시작하는 사용자 이름")
+        elif v == "k":
+            st["ssh_key"] = ask("SSH 개인키 경로 (없는 경로면 새 키 생성 제안)", st["ssh_key"])
+            ensure_key(st)
+        elif v == "b" and BUNDLE["mode"] == "airgap":
+            ask_bastion(ctx, force=True)
+        ctx.save()
+    if diff:
+        ctx.state["clusters"][name]["site_changed_topology"] = diff
+    ctx.save()
+
+
+def require_settings(ctx, name):
+    """Steps run on their own (prepare/deploy) still need complete site values."""
+    ask_bastion(ctx)
+    if node_errors(ctx, name) or not os.path.isfile(os.path.expanduser(ctx.state["clusters"][name]["ssh_key"])):
+        warn("[%s] 설정이 완료되지 않아 입력 단계로 이동합니다" % name)
+        review_settings(ctx, name)
 
 
 # --------------------------------------------------------------------------- 3b. checks
@@ -483,8 +1403,8 @@ PROBE = ("sudo -n true 2>/dev/null && echo SUDO=ok || echo SUDO=fail; . /etc/os-
          "echo DISK=$(df -Pm / | awk 'NR==2{print $4}'); echo TIME=$(date +%s); "
          "echo PY=$(command -v python3 >/dev/null && echo ok || echo none); "
          "echo SWAP=$(awk 'NR>1' /proc/swaps | wc -l); "
-         "echo REPO=$(curl -s -o /dev/null -m 5 -w '%{http_code}' http://BASTION:FPORT/healthz 2>/dev/null || echo 000); "
-         "echo REG=$(curl -s -o /dev/null -m 5 -w '%{http_code}' http://BASTION:RPORT/v2/ 2>/dev/null || echo 000)")
+         "echo REPO=$(curl -s -o /dev/null -m 5 -w '%{http_code}' REPOURL/healthz 2>/dev/null || echo 000); "
+         "echo REG=$(curl -sk -o /dev/null -m 5 -w '%{http_code}' REGURL/v2/ 2>/dev/null || echo 000)")
 
 
 def ssh_base(st):
@@ -492,7 +1412,7 @@ def ssh_base(st):
             "-i", os.path.expanduser(st["ssh_key"])]
 
 
-def probe_node(ctx, st, n):
+def probe_node(ctx, name, st, n):
     r = {"ping": False, "port22": False, "ssh": False}
     r["ping"] = subprocess.call(["ping", "-c", "1", "-W", "2", n["ip"]], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) == 0
     try:
@@ -502,7 +1422,7 @@ def probe_node(ctx, st, n):
         pass
     if not r["port22"]:
         return r
-    cmd = PROBE.replace("BASTION", ctx.bastion).replace("FPORT", str(BUNDLE["ports"]["files"])).replace("RPORT", str(BUNDLE["ports"]["registry"]))
+    cmd = PROBE.replace("REPOURL", ctx.files_base()).replace("REGURL", ctx.registry_url())
     p = subprocess.Popen(ssh_base(st) + ["%s@%s" % (st["ssh_user"], n["ip"]), cmd], stdout=subprocess.PIPE,
                          stderr=subprocess.PIPE, universal_newlines=True)
     try:
@@ -517,7 +1437,41 @@ def probe_node(ctx, st, n):
         if "=" in line:
             k, v = line.split("=", 1)
             r[k.lower()] = v
+    bp = ctx.secrets.get(name, {}).get("become")
+    if r.get("sudo") != "ok" and bp:
+        q = subprocess.Popen(ssh_base(st) + ["%s@%s" % (st["ssh_user"], n["ip"]), "sudo -S -p '' true"],
+                             stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, universal_newlines=True)
+        try:
+            q.communicate(bp + "\n", timeout=20)
+            r["sudo"] = "password" if q.returncode == 0 else "badpass"
+        except subprocess.TimeoutExpired:
+            q.kill()
     return r
+
+
+def copy_key_with_password(ctx, st, ip, password):
+    """Install the public key using the node password (OpenSSH SSH_ASKPASS; no sshpass needed offline)."""
+    d = tempfile.mkdtemp(prefix=".askpass-", dir=ctx.work)
+    helper = os.path.join(d, "askpass.sh")
+    try:
+        with open(helper, "w") as f:
+            f.write('#!/bin/sh\nprintf \'%s\\n\' "$PLAYCE_ASKPASS"\n')   # no secret in the file itself
+        os.chmod(helper, 0o700)
+        env = dict(os.environ, SSH_ASKPASS=helper, SSH_ASKPASS_REQUIRE="force",
+                   DISPLAY=os.environ.get("DISPLAY") or ":0", PLAYCE_ASKPASS=password)
+        cmd = ["ssh-copy-id", "-i", os.path.expanduser(st["ssh_key"]) + ".pub",
+               "-o", "StrictHostKeyChecking=accept-new", "-o", "ConnectTimeout=8", "-o", "NumberOfPasswordPrompts=1",
+               "%s@%s" % (st["ssh_user"], ip)]
+        p = subprocess.Popen(cmd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                             universal_newlines=True, preexec_fn=os.setsid)
+        try:
+            p.communicate(timeout=60)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            return False
+        return p.returncode == 0
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
 
 
 def cmd_check(ctx, name):
@@ -526,15 +1480,17 @@ def cmd_check(ctx, name):
         title("3b. [%s] IP·접속 사전 테스트" % name)
         rows, fails, now = [], [], int(time.time())
         for n in st["nodes"]:
-            r = probe_node(ctx, st, n)
+            r = probe_node(ctx, name, st, n)
             issues = []
             if not r["port22"]:
                 issues.append("SSH 포트 닫힘" + ("" if r["ping"] else "/ping 실패"))
             elif not r["ssh"]:
                 issues.append("SSH 키 인증 실패")
             else:
-                if r.get("sudo") != "ok":
-                    issues.append("비밀번호 없는 sudo 불가")
+                if r.get("sudo") == "badpass":
+                    issues.append("sudo 비밀번호 불일치")
+                elif r.get("sudo") not in ("ok", "password"):
+                    issues.append("sudo 불가 (비밀번호 필요)")
                 if r.get("py") != "ok":
                     issues.append("python3 없음")
                 if c.get("os_key") and r.get("os") and local_key(r["os"]) != c["os_key"]:
@@ -550,10 +1506,11 @@ def cmd_check(ctx, name):
                     pass
                 if BUNDLE["mode"] == "airgap" and ctx.state.get("steps", {}).get("repo"):
                     if r.get("repo") != "200":
-                        issues.append("Bastion 저장소 접근 불가(:%d)" % BUNDLE["ports"]["files"])
+                        issues.append("저장소 접근 불가(%s)" % ctx.files_base())
                     if r.get("reg") not in ("200", "401"):
-                        issues.append("레지스트리 접근 불가(:%d)" % BUNDLE["ports"]["registry"])
-            rows.append([n["name"], n["ip"], "✔" if r["ping"] else "✖", "✔" if r["ssh"] else "✖",
+                        issues.append("레지스트리 접근 불가(%s)" % ctx.registry_hostport())
+            rows.append([n["name"], n["ip"], "✔" if r["ping"] else "✖",
+                         ("✔" if r.get("sudo") == "ok" else "✔ (sudo pw)" if r.get("sudo") == "password" else "✔") if r["ssh"] else "✖",
                          r.get("os", "-"), "%s/%sM" % (r.get("cpu", "-"), r.get("mem", "-")),
                          (G + "OK" + X) if not issues else (R + "; ".join(issues) + X)])
             if issues:
@@ -563,16 +1520,31 @@ def cmd_check(ctx, name):
             ok("모든 노드 사전 테스트 통과")
             ctx.mark(name, "checked")
             return True
-        if any(not r["ssh"] and r["port22"] for _, _, r in fails):
-            print("\n  SSH 키가 노드에 등록되지 않았다면 다음 명령으로 등록할 수 있습니다 (노드 비밀번호 입력):")
-            for n, _, r in fails:
-                if r["port22"] and not r["ssh"]:
-                    print("    ssh-copy-id -i %s.pub %s@%s" % (os.path.expanduser(st["ssh_key"]), st["ssh_user"], n["ip"]))
-            if yes("지금 ssh-copy-id를 실행할까요?", False):
-                for n, _, r in fails:
-                    if r["port22"] and not r["ssh"]:
+        nokey = [n for n, _, r in fails if r["port22"] and not r["ssh"]]
+        if nokey and not ASSUME_YES:
+            print("\n  SSH 키가 등록되지 않은 노드: " + ", ".join(n["name"] for n in nokey))
+            print("  노드의 %s 계정 비밀번호로 키(%s.pub)를 자동 등록할 수 있습니다. 비밀번호는 저장되지 않습니다."
+                  % (st["ssh_user"], os.path.expanduser(st["ssh_key"])))
+            if yes("노드 비밀번호로 SSH 키를 등록할까요?", True):
+                pw = secret("%s 비밀번호 (모든 노드 공통, 다르면 노드별로 다시 묻습니다)" % st["ssh_user"])
+                for n in nokey:
+                    if copy_key_with_password(ctx, st, n["ip"], pw):
+                        ok("%s: 키 등록 완료" % n["name"])
+                        continue
+                    warn("%s: 공통 비밀번호로 실패" % n["name"])
+                    if yes("%s 노드 비밀번호를 직접 입력할까요? (ssh-copy-id 대화형)" % n["name"], True):
                         subprocess.call(["ssh-copy-id", "-o", "StrictHostKeyChecking=accept-new", "-i",
                                          os.path.expanduser(st["ssh_key"]) + ".pub", "%s@%s" % (st["ssh_user"], n["ip"])])
+                pw = None
+                continue   # re-test right away
+        needs_sudo = [n for n, iss, r in fails if r["ssh"] and r.get("sudo") not in ("ok", "password")]
+        if needs_sudo and not ASSUME_YES:
+            print("\n  sudo에 비밀번호가 필요한 노드: " + ", ".join(n["name"] for n in needs_sudo))
+            if yes("sudo 비밀번호를 입력할까요? (메모리에서만 사용, 설치 중 Ansible에 임시 전달)", True):
+                ctx.secrets.setdefault(name, {})["become"] = secret("%s sudo 비밀번호" % st["ssh_user"])
+                st["become_password"] = True
+                ctx.save()
+                continue
         print("")
         v = ask("r=다시 테스트, e=설정 수정, s=경고 무시하고 진행, q=중단", "r")
         if v == "e":
@@ -599,22 +1571,17 @@ def local_key(os_str):
 
 # --------------------------------------------------------------------------- inventory rendering
 def render_inventory(ctx, name):
-    c, st = cluster_def(name), ctx.state["clusters"][name]
-    inv = os.path.join(ctx.work, "clusters", name, "inventory")
+    """/playcecloud/kubespray/inventory/<name>: bundle group_vars with site endpoints + hosts.yaml from site values."""
+    st = ctx.state["clusters"][name]
+    inv = ctx.inv_dir(name)
     src = bpath(os.path.join("clusters", name, "inventory"))
-    if not os.path.isdir(inv):
-        shutil.copytree(src, inv)
-    # group_vars from bundle, with Bastion address substituted if it changed on site
-    old = BUNDLE["bastion"]["host"]
     for root, _, files in os.walk(os.path.join(src, "group_vars")):
         for f in files:
-            s = open(os.path.join(root, f)).read()
-            if old and ctx.bastion != old:
-                s = s.replace(old + ":", ctx.bastion + ":").replace("//" + old, "//" + ctx.bastion)
+            text = substitute_tokens(ctx, open(os.path.join(root, f)).read())
             dst = os.path.join(inv, os.path.relpath(root, src), f)
             if not os.path.isdir(os.path.dirname(dst)):
                 os.makedirs(os.path.dirname(dst))
-            open(dst, "w").write(s)
+            open(dst, "w").write(text)
     hosts, cp, wk = {}, [], []
     for n in st["nodes"]:
         h = {"ansible_host": n["ip"], "ip": n["ip"], "access_ip": n["ip"]}
@@ -641,6 +1608,7 @@ def render_inventory(ctx, name):
 
 
 def runner(ctx, name, playbook_args, log_name, extra_mounts=()):
+    """Run ansible-playbook in the bundled Kubespray runner image against /playcecloud/kubespray."""
     c, st = cluster_def(name), ctx.state["clusters"][name]
     detect_runtime(ctx)
     s = asset_set(c)
@@ -653,11 +1621,23 @@ def runner(ctx, name, playbook_args, log_name, extra_mounts=()):
             ctx.save()
     else:
         rt(ctx, ["pull", img])
+    ks = ensure_kubespray(ctx, c)
     inv = render_inventory(ctx, name)
+    secret_dir = None
+    if st.get("become_password"):
+        bp = ctx.secrets.setdefault(name, {}).get("become") or secret("%s sudo 비밀번호" % st["ssh_user"])
+        ctx.secrets[name]["become"] = bp
+        secret_dir = tempfile.mkdtemp(prefix=".secret-", dir=ctx.work)   # 0700
+        fd = os.open(os.path.join(secret_dir, "become.json"), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w") as f:
+            json.dump({"ansible_become_password": bp}, f)
+        playbook_args = ["-e", "@/playce-secret/become.json"] + list(playbook_args)
+        extra_mounts = list(extra_mounts) + [secret_dir + ":/playce-secret:ro"]
     known = os.path.expanduser("~/.ssh/known_hosts")
-    args = [ctx.rt, "run", "--rm", "--network", "host", "--security-opt", "label=disable",
-            "-v", inv + ":/inventory", "-v", os.path.expanduser(st["ssh_key"]) + ":/root/.ssh/id_rsa:ro",
-            "-e", "ANSIBLE_FORCE_COLOR=1"]
+    args = [ctx.rt, "run", "--rm", "--network", "host", "--security-opt", "label=disable", "-w", "/kubespray"]
+    # air-gap: the extracted release at /playcecloud/kubespray is what runs; online: the image's own copy + our inventory
+    args += ["-v", ks + ":/kubespray"] if ks else ["-v", inv + ":/kubespray/inventory/" + name]
+    args += ["-v", os.path.expanduser(st["ssh_key"]) + ":/root/.ssh/id_rsa:ro", "-e", "ANSIBLE_FORCE_COLOR=1"]
     if os.path.exists(known):
         args += ["-v", known + ":/root/.ssh/known_hosts:ro"]
     else:
@@ -666,24 +1646,30 @@ def runner(ctx, name, playbook_args, log_name, extra_mounts=()):
         args += ["-v", m]
     if sys.stdin.isatty():
         args.append("-t")
-    args += [img, "ansible-playbook", "-i", "/inventory/hosts.yaml", "--private-key", "/root/.ssh/id_rsa", "--become"] + playbook_args
-    sh(args, log=ctx.logfile(name + "-" + log_name))
+    args += [img, "ansible-playbook", "-i", "inventory/%s/hosts.yaml" % name, "--private-key", "/root/.ssh/id_rsa",
+             "--become"] + list(playbook_args)
+    try:
+        sh(args, log=ctx.logfile(name + "-" + log_name))
+    finally:
+        if secret_dir:
+            shutil.rmtree(secret_dir, ignore_errors=True)
 
 
 # --------------------------------------------------------------------------- 3c. prepare
 def cmd_prepare(ctx, name):
     c, st = cluster_def(name), ctx.state["clusters"][name]
+    require_settings(ctx, name)
     title("3c. [%s] 노드 준비: 저장소·패키지·튜닝" % name)
     repo = next((r for r in BUNDLE["os_repos"] if r["key"] == c.get("os_key")), None)
     if BUNDLE["mode"] == "airgap" and not repo:
         raise Abort("이 클러스터 OS(%s)용 오프라인 OS 저장소가 번들에 없습니다" % c.get("os_key"))
     opts = {
         "playce_mode": BUNDLE["mode"],
-        "playce_repo_url": "http://%s:%d/os/%s" % (ctx.bastion, BUNDLE["ports"]["files"], c.get("os_key")) if repo else "",
+        "playce_repo_url": "%s/os/%s" % (ctx.files_base(), c.get("os_key")) if repo else "",
         "playce_repo_format": repo["format"] if repo else "",
         "playce_packages": repo["packages"] if repo else [],
         "playce_set_hostname": True, "playce_manage_hosts": True, "playce_disable_firewall": True,
-        "playce_selinux_permissive": True, "playce_ntp_servers": [],
+        "playce_selinux_permissive": True, "playce_ntp_servers": [], "playce_pin_packages": True,
     }
     print("  기본 작업: OS 저장소를 Bastion으로 전환(기존 설정은 /etc/playce-backup 에 보관), 필수 패키지 설치,")
     print("            swap 해제, 커널 모듈(overlay, br_netfilter, ip_vs…), sysctl·limits 튜닝")
@@ -691,14 +1677,16 @@ def cmd_prepare(ctx, name):
     opts["playce_manage_hosts"] = yes("/etc/hosts 에 클러스터 노드를 등록할까요?", True)
     opts["playce_disable_firewall"] = yes("firewalld/ufw를 비활성화할까요? (Kubernetes 포트 차단 방지)", True)
     opts["playce_selinux_permissive"] = yes("SELinux를 permissive로 설정할까요? (RHEL 계열)", True)
-    ntp = ask("NTP 서버 (쉼표 구분, 비우면 변경 안 함)", "")
+    opts["playce_pin_packages"] = yes("설치한 패키지 버전을 고정할까요? (업그레이드 방지: apt-mark hold / dnf versionlock)", True)
+    ntp = ask("NTP 서버 (쉼표 구분, 비우면 변경 안 함 · 예: Deploy Node %s)" % (ctx.bastion or ""), "")
     opts["playce_ntp_servers"] = [x.strip() for x in ntp.split(",") if x.strip()]
-    vars_path = os.path.join(ctx.work, "clusters", name, "prepare-vars.json")
+    vars_path = os.path.join(ctx.work, "vars", name, "prepare-vars.json")
     if not os.path.isdir(os.path.dirname(vars_path)):
         os.makedirs(os.path.dirname(vars_path))
     json.dump(opts, open(vars_path, "w"), indent=2)
+    books = ctx.p.playbooks if os.path.exists(os.path.join(ctx.p.playbooks, "prepare.yml")) else bpath("installer/playbooks")
     runner(ctx, name, ["/playce/prepare.yml", "-e", "@/playce-vars/prepare-vars.json"], "prepare",
-           extra_mounts=[bpath("installer/playbooks") + ":/playce:ro", os.path.dirname(vars_path) + ":/playce-vars:ro"])
+           extra_mounts=[books + ":/playce:ro", os.path.dirname(vars_path) + ":/playce-vars:ro"])
     ctx.mark(name, "prepared")
     ok("노드 준비 완료")
 
@@ -706,6 +1694,7 @@ def cmd_prepare(ctx, name):
 # --------------------------------------------------------------------------- 3d. deploy
 def cmd_deploy(ctx, name):
     c, st = cluster_def(name), ctx.state["clusters"][name]
+    require_settings(ctx, name)
     title("3d. [%s] Kubernetes 클러스터 설치 (Kubespray %s)" % (name, c["engine_release"]))
     if not st["steps"].get("checked"):
         warn("사전 테스트를 먼저 실행하는 것을 권장합니다")
@@ -728,7 +1717,7 @@ def kube_json(path):
 
 def cmd_kubeconfig(ctx, name):
     title("3e. [%s] kubeconfig 병합 (context = %s)" % (name, name))
-    src = os.path.join(ctx.work, "clusters", name, "inventory", "artifacts", "admin.conf")
+    src = os.path.join(ctx.inv_dir(name), "artifacts", "admin.conf")
     if not os.path.exists(src):
         raise Abort("admin.conf가 없습니다: " + src + " (설치가 완료되었는지 확인)")
     if not shutil.which("kubectl"):
@@ -784,12 +1773,23 @@ def cmd_contexts(ctx):
 
 def cmd_status(ctx):
     title("상태 (번들 %s)" % BUNDLE["bundle_id"])
-    print("  작업 디렉터리: " + ctx.work)
-    print("  Bastion: %s · 저장소 구성 %s" % (ctx.bastion, "완료" if ctx.state.get("steps", {}).get("repo") else "미완료"))
+    print("  기본 경로: %s · 상태 파일: %s" % (ctx.p.base, ctx.state_path))
+    print("  번들 위치: " + HERE)
+    print("  Deploy Node: %s · 환경 점검 %s · 구성 %s" % (
+        ctx.bastion or "(미입력)", "완료" if ctx.state.get("steps", {}).get("env") else "미실행",
+        "완료" if ctx.state.get("steps", {}).get("repo") else "미완료"))
+    if BUNDLE["mode"] == "airgap":
+        print("  저장소: %s (%s) · 레지스트리: %s (%s)" % (ctx.files_base(), ctx.ep.get("repo_mode") or "-",
+                                                    ctx.registry_ref(), ctx.ep.get("registry_mode") or "-"))
+        lr = ctx.state.get("local_repo")
+        print("  로컬 OS 저장소: " + (lr["path"] if lr else "미설정"))
     rows = []
     for c in BUNDLE["clusters"]:
         st = ctx.state["clusters"][c["name"]]["steps"]
-        rows.append([c["name"], c["engine_release"], c.get("kube_version") or "-", len(c["nodes"]),
+        nodes = ctx.state["clusters"][c["name"]]["nodes"]
+        todo = len([n for n in nodes if not n.get("name") or not n.get("ip")])
+        rows.append([c["name"], c["engine_release"], c.get("kube_version") or "-",
+                     "%d%s" % (len(nodes), " (미입력 %d)" % todo if todo else ""),
                      "✔" if st.get("checked") else "-", "✔" if st.get("prepared") else "-",
                      "✔" if st.get("deployed") else "-", "✔" if st.get("kubeconfig") else "-"])
     table(rows, ["클러스터", "Kubespray", "K8s", "노드", "테스트", "준비", "설치", "kubeconfig"])
@@ -811,14 +1811,19 @@ def cmd_reset(ctx, name):
 # --------------------------------------------------------------------------- wizard
 def wizard(ctx, cluster_arg):
     title("Playce Kube Installer · 번들 %s" % BUNDLE["bundle_id"])
-    print("  설치 방식: %s · Bastion: %s · 클러스터: %s"
-          % (BUNDLE["mode"], ctx.bastion, ", ".join(c["name"] for c in BUNDLE["clusters"])))
-    print("  순서: 번들 검증 → Bastion 저장소·레지스트리 → (클러스터별) 설정 확인 → 접속 테스트 → 노드 준비 → 설치 → kubeconfig")
+    print("  설치 방식: %s · Deploy Node: %s · 기본 경로: %s · 클러스터: %s"
+          % (BUNDLE["mode"], ctx.bastion or "(현장 입력)", ctx.p.base, ", ".join(c["name"] for c in BUNDLE["clusters"])))
+    todo = sorted(set(x for c in BUNDLE["clusters"] for x in c.get("site_inputs") or []))
+    if todo:
+        print("  " + Y + "현장에서 입력할 값: " + ", ".join(todo) + X)
+    print("  순서: 번들 검증 → Deploy Node 환경 점검 → Deploy Node 구성(로컬 저장소·런타임·저장소·레지스트리) → "
+          "(클러스터별) 설정 확인 → 접속 테스트 → 노드 준비 → 설치 → kubeconfig")
     if not ctx.state.get("steps", {}).get("verified") or yes("번들 검증을 다시 할까요?", False):
         cmd_verify(ctx)
-    if BUNDLE["mode"] == "airgap":
-        if not ctx.state.get("steps", {}).get("repo") or yes("Bastion 저장소·레지스트리를 다시 구성할까요?", False):
-            cmd_repo(ctx)
+    if not ctx.state.get("steps", {}).get("env") or yes("Deploy Node 환경 점검을 다시 할까요?", False):
+        cmd_env(ctx)
+    if not ctx.state.get("steps", {}).get("repo") or yes("Deploy Node 구성을 다시 할까요?", False):
+        cmd_repo(ctx)
     for name in choose_clusters(ctx, cluster_arg):
         st = ctx.state["clusters"][name]["steps"]
         if st.get("deployed") and not yes("[%s]는 이미 설치되었습니다. 다시 진행할까요?" % name, False):
@@ -835,23 +1840,34 @@ def wizard(ctx, cluster_arg):
 
 def main():
     global ASSUME_YES
-    ap = argparse.ArgumentParser(description="Playce Kube air-gap installer (run on the Bastion as root)")
+    ap = argparse.ArgumentParser(description="Playce Kube air-gap installer (run on the Deploy Node as root)")
     ap.add_argument("command", nargs="?", default="wizard",
-                    choices=["wizard", "verify", "repo", "check", "prepare", "deploy", "kubeconfig", "status", "contexts", "reset"])
+                    choices=["wizard", "verify", "env", "repo", "check", "prepare", "deploy", "kubeconfig", "status",
+                             "contexts", "reset"])
     ap.add_argument("cluster", nargs="?", help="cluster name (or 'all')")
-    ap.add_argument("--work-dir", default=os.environ.get("WORK_DIR") or os.path.join(BUNDLE["work_dir_default"], BUNDLE["bundle_id"]))
+    ap.add_argument("--base", default=os.environ.get("PLAYCE_BASE") or DEFAULT_BASE,
+                    help="Deploy Node base directory (default %s)" % DEFAULT_BASE)
     ap.add_argument("--yes", action="store_true", help="accept defaults (non-interactive); destructive confirmations still apply defaults")
     a = ap.parse_args()
     ASSUME_YES = a.yes
-    if os.geteuid() != 0 and a.command not in ("verify", "status"):
+    read_only = a.command in ("verify", "env", "status")
+    if os.geteuid() != 0 and not read_only:
         print(R + "root 권한이 필요합니다: sudo ./install.sh " + " ".join(sys.argv[1:]) + X)
         return 1
-    ctx = Ctx(a.work_dir)
+    try:
+        ctx = Ctx(a.base)
+    except (IOError, OSError) as e:
+        if not read_only:
+            raise
+        print(Y + "상태 파일을 저장할 수 없어 읽기 전용으로 실행합니다 (%s)" % e + X)
+        ctx = Ctx(a.base, persist=False)
     try:
         if a.command == "wizard":
             wizard(ctx, a.cluster)
         elif a.command == "verify":
             cmd_verify(ctx)
+        elif a.command == "env":
+            cmd_env(ctx)
         elif a.command == "repo":
             cmd_repo(ctx)
         elif a.command in ("check", "prepare", "deploy", "kubeconfig", "reset"):

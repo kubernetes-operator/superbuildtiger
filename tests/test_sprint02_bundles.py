@@ -132,16 +132,17 @@ class TestRendering(unittest.TestCase):
         self.assertEqual(kube_version_value("v2.31.0", "1.35.4"), "1.35.4")
 
     def test_offline_overrides_enabled_from_release_sample(self):
-        y = render_offline("10.0.0.5", OFFLINE_SAMPLE)
-        self.assertIn('registry_host: "10.0.0.5:5000"', y)
-        self.assertIn('files_repo: "http://10.0.0.5:8080/offline-files"', y)
+        y = render_offline(OFFLINE_SAMPLE)
+        self.assertIn('registry_host: "PLAYCE_REGISTRY"', y)   # endpoints are decided on site
+        self.assertIn('files_repo: "PLAYCE_FILES_URL"', y)
+        self.assertIn('prefix: "PLAYCE_REGISTRY_HOSTPORT"', y)
         self.assertIn('kubeadm_download_url: "{{ files_repo }}/dl.k8s.io/release/v{{ kube_version }}', y)
         self.assertIn('kube_image_repo: "{{ registry_host }}"', y)
         self.assertNotIn("ubuntu_repo", y)      # OS mirrors are not ours to override
         self.assertNotIn("github_url", y)
         self.assertNotIn("myprivateregisry", y)
         with self.assertRaises(ValueError):
-            render_offline("10.0.0.5", None)
+            render_offline(None)
 
     def test_endpoint_and_yaml(self):
         self.assertEqual(split_endpoint("https://api.example.com:8443/"), ("api.example.com", 8443))
@@ -163,7 +164,13 @@ class TestReadiness(BundleCase):
         _, cl = self.cluster(host=None, inventory={"ssh_user": "", "nodes": NODES[:2]}, cni="other")
         r = self.s.bundle_readiness(ALICE, cl["id"])
         self.assertFalse(r["ready"])
-        self.assertTrue({"INVENTORY", "SSH_USER", "CNI", "BASTION_HOST", "OFFLINE_ASSETS"} <= self.codes(r), r["blockers"])
+        self.assertTrue({"INVENTORY", "CNI", "OFFLINE_ASSETS"} <= self.codes(r), r["blockers"])
+        # SSH user / Bastion address left blank are site inputs (asked by install.sh), not blockers
+        self.assertFalse({"SSH_USER", "BASTION_HOST"} & self.codes(r))
+        site = next(c for c in r["checks"] if c["code"] == "SITE_INPUT")
+        self.assertEqual(site["severity"], "warning")
+        self.assertIn("SSH 사용자", site["message"])
+        self.assertIn("Bastion 주소", site["message"])
         with self.assertRaises(Conflict) as cm:
             self.s.create_bundle(ALICE, {"cluster_id": cl["id"], "accept_unverified_release": True})
         self.assertEqual(cm.exception.code, "BUNDLE_NOT_READY")
@@ -215,7 +222,7 @@ class TestBuild(BundleCase):
         return top, json.loads((top / "bundle.json").read_text())
 
     def run_installer(self, top, *args):
-        return subprocess.run([sys.executable, "installer/playce_installer.py", *args, "--work-dir", str(self.tmp / "work")],
+        return subprocess.run([sys.executable, "installer/playce_installer.py", *args, "--base", str(self.tmp / "work")],
                               cwd=top, capture_output=True, text=True)
 
     def test_online_bundle_contents(self):
@@ -263,7 +270,13 @@ class TestBuild(BundleCase):
         self.assertEqual(bj["clusters"][0]["os_key"], "ubuntu-24.04")
         self.assertEqual(bj["asset_sets"][0]["images"], ["registry.k8s.io/pause:3.10", "quay.io/cilium/cilium:v1.17.0"])
         off = (top / "clusters/prod-a/inventory/group_vars/all/offline.yml").read_text()
-        self.assertIn('files_repo: "http://10.0.0.5:8080/offline-files"', off)
+        self.assertIn('files_repo: "PLAYCE_FILES_URL"', off)
+        self.assertEqual(bj["base_dir"], "/playcecloud")
+        self.assertIn("/playcecloud/srcdata", (top / "README.md").read_text())
+        # the manual also stays on the build site, next to the archive
+        side = Path(b["readme_path"])
+        self.assertTrue(side.is_file() and side.parent == Path(b["server_path"]).parent)
+        self.assertEqual(side.read_text(), (top / "README.md").read_text())
         self.assertIn('kube_version: "1.35.4"', (top / "clusters/prod-a/inventory/group_vars/k8s_cluster/k8s-cluster.yml").read_text())
         self.assertEqual(self.run_installer(top, "verify").returncode, 0)
         (top / sd / "offline-files.tar.gz").write_bytes(b"tampered")
@@ -305,6 +318,303 @@ class TestBuild(BundleCase):
         self.assertEqual(self.s.get_bundle(BOB, b["bundle_id"])["bundle_id"], b["bundle_id"])
         with self.assertRaises(Forbidden):
             self.s.create_bundle(BOB, {"cluster_id": cl["id"], "accept_unverified_release": True})
+
+
+SITE_NODES = [{"name": "", "ip": "", "roles": ["control-plane"]},
+              {"name": "", "ip": "", "roles": ["control-plane"]},
+              {"name": "", "ip": "", "roles": ["control-plane"]},
+              {"name": "wk-01", "ip": "", "roles": ["worker"]},
+              {"name": "", "ip": "", "roles": ["worker"]}]
+
+
+class TestSiteInputs(BundleCase):
+    """Node names/IPs, SSH user and the Bastion address may be left for the site (asked by install.sh)."""
+
+    def site_bundle(self):
+        make_asset_set(self.assets_root)
+        make_os_repo(self.assets_root)
+        _, cl = self.cluster(host=None, inventory={"ssh_user": "", "nodes": SITE_NODES})
+        r = self.s.bundle_readiness(ALICE, cl["id"])
+        self.assertTrue(r["ready"], r["blockers"])
+        b = self.s.create_bundle(ALICE, {"cluster_id": cl["id"], "accept_unverified_release": True})
+        return b, self.extract(b)
+
+    def load(self, top, name):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(name, top / "installer/playce_installer.py")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    def test_given_values_are_still_validated(self):
+        _, cl = self.cluster(inventory={"ssh_user": "Bad User", "nodes": [dict(n, name="", ip="10.0.0.1") for n in NODES]})
+        r = self.s.bundle_readiness(ALICE, cl["id"])
+        codes = {c["code"] for c in r["blockers"]}
+        self.assertIn("SSH_USER", codes)
+        self.assertIn("IP 중복", next(c["message"] for c in r["blockers"] if c["code"] == "INVENTORY"))
+
+    def test_bundle_with_site_inputs(self):
+        b, top = self.site_bundle()
+        bj = json.loads((top / "bundle.json").read_text())
+        c = bj["clusters"][0]
+        self.assertEqual(bj["bastion"]["host"], "")
+        self.assertEqual(c["ssh_user"], "")
+        self.assertEqual([n["ip"] for n in c["nodes"]], [""] * 5)
+        self.assertEqual(c["nodes"][3]["name"], "wk-01")
+        self.assertEqual(c["design_node_counts"]["control_plane"], 3)
+        self.assertIn("Bastion 주소", c["site_inputs"])
+        self.assertIn("SSH 사용자", c["site_inputs"])
+        off = (top / "clusters/prod-a/inventory/group_vars/all/offline.yml").read_text()
+        self.assertIn('registry_host: "PLAYCE_REGISTRY"', off)
+        readme = (top / "README.md").read_text()
+        self.assertIn("현장에서 입력할 값", readme)
+        self.assertIn("SSH 사용자", readme)
+
+    def test_installer_asks_for_missing_values_and_substitutes_bastion(self):
+        b, top = self.site_bundle()
+        mod = self.load(top, "pi_site_" + b["bundle_id"])
+        ctx = mod.Ctx(str(self.tmp / "work"))
+        key = self.tmp / "id_test"
+        key.write_text("dummy")
+        ctx.state["clusters"]["prod-a"]["ssh_key"] = str(key)
+        answers = iter([
+            "10.0.0.5",                                   # Bastion address
+            "cp-01", "10.0.0.11", "cp-02", "10.0.0.12",
+            "BAD_NAME", "cp-03", "10.0.0.11", "10.0.0.13",  # invalid name / duplicate IP are re-asked
+            "", "10.0.0.21",                              # wk-01 keeps its bundled name
+            "wk-02", "10.0.0.22",
+            "playce",                                     # SSH user
+            "a", "2", "wk-03", "10.0.0.23",              # add a worker on site
+            "",                                           # proceed
+        ])
+        mod.input = lambda prompt="": next(answers)
+        import builtins
+        orig = builtins.input
+        builtins.input = mod.input
+        try:
+            mod.ask_bastion(ctx, force=True)
+            mod.review_settings(ctx, "prod-a")
+        finally:
+            builtins.input = orig
+        st = json.loads(Path(ctx.state_path).read_text())
+        nodes = st["clusters"]["prod-a"]["nodes"]
+        self.assertEqual([n["name"] for n in nodes], ["cp-01", "cp-02", "cp-03", "wk-01", "wk-02", "wk-03"])
+        self.assertEqual(nodes[2]["ip"], "10.0.0.13")
+        self.assertEqual((st["bastion_host"], st["clusters"]["prod-a"]["ssh_user"]), ("10.0.0.5", "playce"))
+        self.assertIn("현장 변경", st["clusters"]["prod-a"]["site_changed_topology"])
+        inv = mod.render_inventory(ctx, "prod-a")
+        off = Path(inv, "group_vars/all/offline.yml").read_text()
+        self.assertIn('registry_host: "10.0.0.5:5000"', off)
+        self.assertNotIn("PLAYCE_", off)
+        self.assertIn('files_repo: "http://10.0.0.5:8080/kubernetes"', off)
+        self.assertTrue(inv.startswith(str(self.tmp / "work" / "kubespray" / "inventory")))
+        doc = json.loads(Path(inv, "hosts.yaml").read_text().split("\n", 1)[1])
+        self.assertEqual(doc["all"]["vars"]["ansible_user"], "playce")
+        self.assertEqual(doc["all"]["hosts"]["wk-03"]["ansible_host"], "10.0.0.23")
+
+    def test_non_interactive_run_refuses_missing_values(self):
+        b, top = self.site_bundle()
+        mod = self.load(top, "pi_yes_" + b["bundle_id"])
+        mod.ASSUME_YES = True
+        ctx = mod.Ctx(str(self.tmp / "work2"))
+        ctx.state["bastion_host"] = "10.0.0.5"
+        with self.assertRaises(mod.Abort):
+            mod.fill_missing(ctx, "prod-a")    # node names have no default under --yes
+        self.assertRaises(mod.Abort, mod.secret, "pw")
+
+    def test_become_password_only_lives_in_a_temp_file_during_the_run(self):
+        b, top = self.site_bundle()
+        mod = self.load(top, "pi_pw_" + b["bundle_id"])
+        ctx = mod.Ctx(str(self.tmp / "work3"))
+        ctx.state["bastion_host"] = "10.0.0.5"
+        st = ctx.state["clusters"]["prod-a"]
+        st["ssh_user"] = "playce"
+        st["nodes"] = [dict(n, name=f"n{i}", ip=f"10.0.0.{i + 1}") for i, n in enumerate(st["nodes"])]
+        st["become_password"] = True
+        ctx.secrets["prod-a"] = {"become": "s3cret-pw"}
+        ctx.rt = "podman"
+        ctx.state["runner_loaded"] = [bj_c["runner_image"] for bj_c in mod.BUNDLE["clusters"]]
+        seen = {}
+
+        def fake_sh(args, **kw):
+            mounts = [args[i + 1] for i, a in enumerate(args) if a == "-v"]
+            sec = next(m.split(":")[0] for m in mounts if m.endswith(":/playce-secret:ro"))
+            f = Path(sec, "become.json")
+            seen["mode"] = oct(f.stat().st_mode & 0o777)
+            seen["content"] = json.loads(f.read_text())
+            seen["dir"] = sec
+            seen["args"] = args
+            return 0
+        mod.sh = fake_sh
+        mod.runner(ctx, "prod-a", ["cluster.yml"], "deploy")
+        self.assertEqual(seen["mode"], "0o600")
+        self.assertEqual(seen["content"], {"ansible_become_password": "s3cret-pw"})
+        self.assertIn("@/playce-secret/become.json", seen["args"])
+        self.assertFalse(Path(seen["dir"]).exists())
+        blob = b"".join(p.read_bytes() for p in Path(ctx.work).rglob("*") if p.is_file())
+        self.assertNotIn(b"s3cret-pw", blob)
+
+
+class TestDeployNode(BundleCase):
+    """/playcecloud layout, endpoints chosen on site, existing registry/repository reuse, env check.
+    Uses --base under a temp dir; nothing touches system repositories or packages."""
+
+    def setUp(self):
+        super().setUp()
+        make_asset_set(self.assets_root)
+        make_os_repo(self.assets_root)
+        _, cl = self.cluster()
+        self.b = self.s.create_bundle(ALICE, {"cluster_id": cl["id"], "accept_unverified_release": True})
+        self.top = self.extract(self.b)
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("pi_dn_" + secrets.token_hex(4), self.top / "installer/playce_installer.py")
+        self.mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.mod)
+        self.base = self.tmp / "pc"
+        self.ctx = self.mod.Ctx(str(self.base))
+
+    def answer(self, *values):
+        it = iter(values)
+        import builtins
+        orig = builtins.input
+        builtins.input = lambda prompt="": next(it)
+        self.addCleanup(setattr, builtins, "input", orig)
+
+    def test_layout_script_and_asset_extraction(self):
+        m, ctx = self.mod, self.ctx
+        m.install_layout(ctx)
+        for rel in ("conf/registry", "conf/repository", "data/registry/docker", "data/repositories/kubernetes",
+                    "data/repositories/helm-chart", "data/repositories/os", "data/repositories/certs", "data/nfsshare",
+                    "playcekube/script", "playcekube/installer", "playcekube/playbooks", "srcdata"):
+            self.assertTrue((self.base / rel).is_dir(), rel)
+        script = (self.base / "playcekube/script/install_playcekube").read_text()
+        self.assertIn("PLAYCE_BUNDLE_DIR", script)
+        self.assertIn("--base " + str(self.base), script)
+        self.assertTrue((self.base / "playcekube/playbooks/prepare.yml").is_file())
+        self.assertTrue(Path(ctx.state_path).is_file() and Path(ctx.state_path).parent == self.base / "playcekube/state")
+        # real offline-files layout: offline-files/<host>/<path> → data/repositories/kubernetes/<host>/<path>
+        s = m.BUNDLE["asset_sets"][0]
+        with tarfile.open(self.top / s["files"]["offline-files"], "w:gz") as tf:
+            data = b"kubectl-binary"
+            ti = tarfile.TarInfo("offline-files/dl.k8s.io/release/v1.35.4/bin/linux/amd64/kubectl")
+            ti.size = len(data)
+            tf.addfile(ti, io.BytesIO(data))
+            ti = tarfile.TarInfo("offline-files/../../escape")
+            ti.size = 1
+        m.extract_assets(ctx)
+        self.assertEqual((self.base / "data/repositories/kubernetes/dl.k8s.io/release/v1.35.4/bin/linux/amd64/kubectl").read_bytes(), b"kubectl-binary")
+        self.assertTrue((self.base / "data/repositories/os/ubuntu-24.04/Packages").is_file())
+        self.assertEqual((self.base / "data/repositories/healthz").read_text(), "playce-repo-ok\n")
+        self.assertIn(self.b["bundle_id"], (self.base / "data/repositories/playce-repo.json").read_text())
+
+    def test_unsafe_archive_member_refused(self):
+        bad = self.tmp / "bad.tar"
+        with tarfile.open(bad, "w") as tf:
+            ti = tarfile.TarInfo("../escape.txt")
+            ti.size = 1
+            tf.addfile(ti, io.BytesIO(b"x"))
+        with self.assertRaises(self.mod.Abort):
+            self.mod.safe_extract(str(bad), str(self.tmp / "dest"))
+
+    def test_external_registry_and_repository_endpoints_in_offline_settings(self):
+        m, ctx = self.mod, self.ctx
+        ctx.state["bastion_host"] = "10.0.0.5"
+        ctx.ep.update(repo_mode="external", files_base="http://repo.example.com/pc", registry_mode="external",
+                      registry="harbor.example.com:443", registry_scheme="https", registry_project="playce")
+        inv = m.render_inventory(ctx, "prod-a")
+        off = Path(inv, "group_vars/all/offline.yml").read_text()
+        self.assertIn('registry_host: "harbor.example.com:443/playce"', off)
+        self.assertIn('files_repo: "http://repo.example.com/pc/kubernetes"', off)
+        self.assertIn('prefix: "harbor.example.com:443"', off)
+        self.assertIn('host: "https://harbor.example.com:443"', off)
+        self.assertNotIn("PLAYCE_", off)
+        self.assertEqual(Path(inv), self.base / "kubespray/inventory/prod-a")
+
+    def test_kubespray_is_placed_at_base_and_inventories_survive_release_change(self):
+        m, ctx = self.mod, self.ctx
+        ctx.state["bastion_host"] = "10.0.0.5"
+        c = m.cluster_def("prod-a")
+        ks = Path(m.ensure_kubespray(ctx, c))
+        self.assertEqual(ks, self.base / "kubespray")
+        self.assertTrue((ks / "inventory/sample/group_vars/all/offline.yml").is_file())
+        self.assertEqual((ks / ".playce-release").read_text().strip(), "v2.31.0")
+        m.render_inventory(ctx, "prod-a")
+        self.assertEqual(m.ensure_kubespray(ctx, c), str(ks))            # same release → untouched
+        (ks / ".playce-release").write_text("v2.30.0\n")                # pretend an older release was last used
+        m.ensure_kubespray(ctx, c)
+        self.assertTrue((ks / "inventory/prod-a/hosts.yaml").is_file())   # cluster inventory carried over
+        self.assertTrue(list(self.base.glob("kubespray-v2.30.0-*")))      # previous release kept
+
+    def test_env_check_writes_report(self):
+        m, ctx = self.mod, self.ctx
+        m.yes = lambda *a, **k: True
+        ctx.state["clusters"]["prod-a"]["nodes"][0]["ip"] = "127.0.0.1"
+        m.cmd_env(ctx)
+        rep = json.loads(next((self.base / "playcekube/logs").glob("*env-check.json")).read_text())
+        cats = {r["category"] for r in rep["results"]}
+        self.assertTrue({"OS", "자원", "네트워크", "DNS", "시간", "포트", "런타임", "도구"} <= cats, cats)
+        items = {r["item"] for r in rep["results"]}
+        self.assertTrue({"CPU 코어", "메모리", "기본 경로", "nameserver", "NTP 동기화"} <= items, items)
+        self.assertIn("노드 경로 127.0.0.1", items)
+        self.assertTrue(ctx.state["steps"]["env"])
+
+    def serve(self, routes):
+        import http.server
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                body = routes.get(self.path)
+                self.send_response(200 if body is not None else 404)
+                self.end_headers()
+                self.wfile.write((body or "").encode())
+            def log_message(self, *a):
+                pass
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.shutdown)
+        return srv.server_address[1]
+
+    def test_existing_registry_and_repository_on_ports_are_reused(self):
+        if not shutil.which("curl"):
+            self.skipTest("curl not available")
+        m, ctx = self.mod, self.ctx
+        m.yes = lambda *a, **k: True
+        m.running = lambda ctx, name: False
+        ctx.rt = "podman"
+        ctx.state["bastion_host"] = "127.0.0.1"
+        rport = self.serve({"/v2/": "{}"})
+        fport = self.serve({"/healthz": "playce-repo-ok", "/playce-repo.json": json.dumps({"bundles": [self.b["bundle_id"]]})})
+        ctx.ep.update(registry_port=rport, files_port=fport)
+        self.answer("1", "1")                      # "this Deploy Node" for registry and repository
+        m.setup_registry(ctx)
+        self.assertEqual((ctx.ep["registry_mode"], ctx.ep["push_host"]), ("existing-local", f"localhost:{rport}"))
+        self.assertTrue(m.setup_repository(ctx))
+        self.assertEqual((ctx.ep["repo_mode"], ctx.files_base()), ("existing-local", f"http://127.0.0.1:{fport}"))
+
+    def test_existing_external_repository_is_verified_by_bundle_id(self):
+        if not shutil.which("curl"):
+            self.skipTest("curl not available")
+        m, ctx = self.mod, self.ctx
+        port = self.serve({"/pc/playce-repo.json": json.dumps({"bundles": [self.b["bundle_id"]]})})
+        self.answer("2", f"http://127.0.0.1:{port}/pc")
+        self.assertTrue(m.setup_repository(ctx))
+        self.assertEqual(ctx.ep["repo_mode"], "external")
+        self.assertEqual(ctx.token_values()["PLAYCE_FILES_URL"], f"http://127.0.0.1:{port}/pc/kubernetes")
+
+
+class TestBundleReadmeApi(BundleCase):
+    def test_readme_served_and_regenerated_when_missing(self):
+        _, cl = self.cluster(mode="online")
+        b = self.s.create_bundle(ALICE, {"cluster_id": cl["id"], "accept_unverified_release": True})
+        self.assertEqual(b["links"]["readme"], f"/v1/bundles/{b['bundle_id']}/readme")
+        text, name = self.s.bundle_readme(ALICE, b["bundle_id"])
+        self.assertTrue(name.endswith(".README.md"))
+        self.assertIn("/playcecloud/srcdata", text)
+        self.assertIn("/playcecloud/kubespray", text)
+        Path(b["readme_path"]).unlink()
+        text2, _ = self.s.bundle_readme(ALICE, b["bundle_id"])     # older bundles: rendered from the manifest
+        self.assertIn(b["bundle_id"], text2)
+        with self.assertRaises(Exception):
+            self.s.bundle_readme(BOB, b["bundle_id"])
 
 
 FAKE_KUBECTL = r"""#!/usr/bin/env python3
@@ -366,7 +676,7 @@ class TestInstallerLogic(BundleCase):
                                      "users": [{"name": "other-admin", "user": {}}],
                                      "contexts": [{"name": "other", "context": {"cluster": "other", "user": "other-admin"}}]})
         (home / ".kube/config").write_text(json.dumps(other))
-        art = Path(ctx.work, "clusters/prod-a/inventory/artifacts")
+        art = Path(ctx.inv_dir("prod-a"), "artifacts")
         art.mkdir(parents=True)
         (art / "admin.conf").write_text(json.dumps(ADMIN_CONF))
         old_env = dict(os.environ)

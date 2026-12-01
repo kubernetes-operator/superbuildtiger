@@ -980,7 +980,9 @@ class Store:
                           "kube_version": c.get("kube_version"), "nodes": c["nodes"]} for c in (manifest or {}).get("clusters", [])],
             "nodes": [n for c in (manifest or {}).get("clusters", []) for n in c["nodes"]],
             "created_by": b["created_by"], "created_at": b["created_at"],
-            "links": {"self": f"/v1/bundles/{b['id']}", "download": f"/v1/bundles/{b['id']}/download"},
+            "readme_path": str((path.parent / bundle_mod.readme_name(b["filename"])).resolve()) if path else None,
+            "links": {"self": f"/v1/bundles/{b['id']}", "download": f"/v1/bundles/{b['id']}/download",
+                      "readme": f"/v1/bundles/{b['id']}/readme"},
         }
 
     def get_bundle(self, p: Principal, bid: str) -> dict:
@@ -1001,6 +1003,20 @@ class Store:
             raise NotFound("bundle file missing on server", code="BUNDLE_FILE_MISSING")
         self.audit(p, "download", "bundle", bid, customer_id=b["customer_id"])
         return path, b["filename"]
+
+    def bundle_readme(self, p: Principal, bid: str) -> tuple[str, str]:
+        """The installer manual kept on the build site. Older bundles without the file are re-rendered
+        from their stored manifest (same content as README.md inside the archive)."""
+        b = self._bundle_row(p, bid)
+        if b["state"] != "READY" or not b["filename"] or not b["manifest_json"]:
+            raise NotFound("bundle manual not available")
+        name = bundle_mod.readme_name(b["filename"])
+        path = (self.bundles_dir / bid / name) if self.bundles_dir else None
+        if path and path.is_file():
+            text = path.read_text(encoding="utf-8")
+        else:
+            text = bundle_mod.render_readme(json.loads(b["manifest_json"]))
+        return text, name
 
     def list_assets(self, p: Principal) -> dict:
         return self.assets.describe()
