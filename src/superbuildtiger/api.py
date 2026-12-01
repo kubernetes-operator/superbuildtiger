@@ -18,7 +18,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 from . import __version__
-from .auth import AuthError, PasswordFileAuth, ProviderFn
+from .auth import AuthError, PasswordFileAuth, PolicyError, ProviderFn
 from .releases import EngineReleaseCatalog
 from .builder import BuilderService
 from .store import ApiError, Invalid, NotFound, Store
@@ -73,6 +73,8 @@ def openapi_document() -> dict:
             "/v1/auth/login": {"post": op("Password-file login; sets HttpOnly session cookie (public)", "auth", "Login")},
             "/v1/auth/logout": {"post": op("Invalidate session", "auth")},
             "/v1/auth/session": {"get": op("Current principal and password policy summary", "auth")},
+            "/v1/auth/password": {"post": op("Change own password (current + new; min 8 chars, policy enforced). "
+                                             "Public so an expired password can be changed with username", "auth", "PasswordChange")},
             "/v1/customers/{customerId}/grants": {"get": op("Per-customer access grants", "access"),
                                                   "post": op("Set/remove grant (owner or admin)", "access", "Grant")},
             "/v1/workspace/mockup-v0.8": {"get": op("Server-authoritative workspace in v0.8 browser shape", "workspace")},
@@ -111,7 +113,7 @@ def openapi_document() -> dict:
             "/v1/builder/jobs/{jobId}/cancel": {"post": op("Cancel running build job (admin)", "builder")},
             "/v1/clusters/{clusterId}/bundle-readiness": {"get": op("Installable bundle readiness checks (?mode=airgap|online)", "bundles")},
             "/v1/clusters/{clusterId}/bundles": {"get": op("Bundles generated for cluster", "bundles")},
-            "/v1/bundles": {"post": op("Generate installable Kubespray bundle (409 BUNDLE_NOT_READY with failing checks)", "bundles", "BundleCreate", "201")},
+            "/v1/bundles": {"post": op("Generate installable Kubespray bundle (409 BUNDLE_NOT_READY with failing checks; async=true → 202 BUILDING, poll GET for percent/stage)", "bundles", "BundleCreate", "201")},
             "/v1/bundles/{bundleId}": {"get": op("Bundle state, sha256, server path", "bundles")},
             "/v1/bundles/{bundleId}/download": {"get": op("Download bundle archive (tar / tar.gz)", "bundles")},
             "/v1/bundles/{bundleId}/readme": {"get": op("Installer manual (README.md) kept on the build site", "bundles")},
@@ -132,6 +134,10 @@ def openapi_document() -> dict:
                 "context": {"type": "string"}, "bastion_id": {"type": "string", "nullable": True}}},
             "ClusterPatch": obj,
             "BastionPatch": obj,
+            "PasswordChange": {"type": "object", "required": ["current_password", "new_password"],
+                               "properties": {"username": {"type": "string", "description": "only when not logged in (expired password)"},
+                                              "current_password": {"type": "string", "format": "password"},
+                                              "new_password": {"type": "string", "format": "password", "minLength": 8}}},
             "Login": {"type": "object", "required": ["username", "password"],
                       "properties": {"username": {"type": "string"}, "password": {"type": "string", "format": "password"}}},
             "Grant": {"type": "object", "required": ["principal_id"], "properties": {
@@ -145,7 +151,8 @@ def openapi_document() -> dict:
             "BundleCreate": {"type": "object", "properties": {
                 "cluster_id": {"type": "string"}, "cluster_ids": {"type": "array", "items": {"type": "string"}},
                 "spec_revision": {"type": "integer"}, "bastion_os": {"type": "string"}, "label": {"type": "string"},
-                "mode": {"enum": ["airgap", "online"]}, "accept_unverified_release": {"type": "boolean"}}},
+                "mode": {"enum": ["airgap", "online"]}, "accept_unverified_release": {"type": "boolean"},
+                "async": {"type": "boolean", "description": "build in the background; state BUILDING with percent/stage until READY/FAILED"}}},
             "BuildPlanCreate": {"type": "object", "required": ["cluster_id"], "properties": {
                 "cluster_id": {"type": "string"}, "spec_revision": {"type": "integer"},
                 "operation": {"enum": ["install"]}, "bundle_mode": {"enum": ["selected", "full"]},
@@ -292,13 +299,34 @@ class ApiHandler(BaseHTTPRequestHandler):
         return self._send(200, {"logged_out": True},
                           headers={"Set-Cookie": PasswordFileAuth.clear_cookie_header()})
 
+    @route("POST", r"/v1/auth/password", public=True)
+    def change_password(self, p, body):
+        """Logged-in user changes their own password; with an expired password (login refused) the username is sent."""
+        if self.auth is None:
+            raise ApiError("password login not configured", code="AUTH_NOT_CONFIGURED")
+        body = body if isinstance(body, dict) else {}
+        username = p.id if p is not None else body.get("username")
+        uname = username if isinstance(username, str) and len(username) <= 64 else "invalid"
+        try:
+            self.auth.change_password(username, body.get("current_password"), body.get("new_password"),
+                                      keep_token=self.auth.token_from(self.headers) if p is not None else None)
+        except AuthError as exc:
+            self.store.audit_anonymous(uname, "password_change", exc.code)
+            return self._send(exc.status, {"error": exc.code, "message": exc.message})
+        except PolicyError as exc:
+            self.store.audit_anonymous(uname, "password_change", "POLICY")
+            return self._send(400, {"error": "PASSWORD_POLICY", "message": "; ".join(exc.problems), "problems": exc.problems})
+        self.store.audit_anonymous(uname, "password_change", "ok")
+        return self._send(200, {"changed": True, "principal": uname})
+
     @route("GET", r"/v1/auth/session")
     def session(self, p, body):
         pol = self.auth.policy if self.auth else {}
         return self._send(200, {"principal": p.id, "role": p.role, "can_create_customers": p.can_create_customers,
                                 "authenticated_by": p.authenticated_by,
                                 "session_idle_minutes": pol.get("session_idle_minutes"),
-                                "session_max_hours": pol.get("session_max_hours")})
+                                "session_max_hours": pol.get("session_max_hours"),
+                                "password_policy": {k: pol.get(k) for k in ("min_length", "min_character_classes", "history", "max_age_days")}})
 
     @route("GET", r"/v1/customers/([A-Za-z0-9-]+)/grants")
     def list_grants(self, p, body, cid):
@@ -518,7 +546,8 @@ class ApiHandler(BaseHTTPRequestHandler):
     @route("POST", r"/v1/bundles")
     def create_bundle(self, p, body):
         b = self.store.create_bundle(p, body)
-        return self._send(201 if b["state"] == "READY" else 500, b, headers={"Location": b["links"]["self"]})
+        status = {"READY": 201, "BUILDING": 202}.get(b["state"], 500)
+        return self._send(status, b, headers={"Location": b["links"]["self"]})
 
     @route("GET", r"/v1/bundles/([A-Za-z0-9-]+)")
     def get_bundle(self, p, body, bid):

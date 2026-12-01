@@ -282,6 +282,33 @@ class PasswordFileAuth:
             self._sessions[hashlib.sha256(token.encode()).hexdigest()] = _Session(username, now, now)
         return token, self._principal(user)
 
+    def change_password(self, username: str, current: str, new: str, keep_token: str | None = None) -> None:
+        """Self-service password change (also for an expired password). The current password is verified with the
+        same lockout as login; the new one must satisfy the policy (min 8 chars …) and not reuse recent ones.
+        Every other session of the user is ended."""
+        if not all(isinstance(x, str) for x in (username, current, new)) or len(current) > 1024 or len(new) > 1024:
+            raise AuthError("INVALID_CREDENTIALS", "invalid username or password")
+        pol, now = self.policy, self.clock()
+        with self._lock:
+            f = self._failures.setdefault(username, _Failures())
+            if f.locked_until > now:
+                raise AuthError("ACCOUNT_LOCKED", "too many failed attempts; try again later", 429)
+        user = self.users.get(username)
+        if not verify_password(current, user["password_hash"] if user else self._dummy) or user is None or user.get("disabled"):
+            with self._lock:
+                f.count += 1
+                if f.count >= pol["lockout_threshold"]:
+                    f.locked_until, f.count = now + pol["lockout_minutes"] * 60, 0
+            raise AuthError("INVALID_CREDENTIALS", "current password is incorrect", 403)
+        if new == current:
+            raise PolicyError(["new password must differ from the current one"])
+        self.users.set_password(username, new)      # raises PolicyError with the policy problems
+        keep = hashlib.sha256(keep_token.encode()).hexdigest() if keep_token else None
+        with self._lock:
+            self._failures.pop(username, None)
+            for k in [k for k, s in self._sessions.items() if s.username == username and k != keep]:
+                self._sessions.pop(k, None)
+
     def logout(self, token: str | None) -> None:
         if token:
             with self._lock:

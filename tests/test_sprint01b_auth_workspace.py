@@ -222,6 +222,34 @@ class TestHttpLogin(unittest.TestCase):
         self.assertEqual([tuple(r) for r in rows], [("alice", "login", "INVALID_CREDENTIALS"), ("alice", "login", "ok"), ("alice", "logout", "ok")])
         self.assertFalse(any(self.pw in str(tuple(r)) for r in self.conn.execute("SELECT * FROM audit_events")))
 
+    def test_password_change_self_service(self):
+        _, _, h = self.call("POST", "/v1/auth/login", {"username": "alice", "password": self.pw})
+        cookie = h["Set-Cookie"].split(";")[0]
+        _, _, h2 = self.call("POST", "/v1/auth/login", {"username": "alice", "password": self.pw})
+        other = h2["Set-Cookie"].split(";")[0]
+        st, s, _ = self.call("GET", "/v1/auth/session", cookie=cookie)
+        self.assertEqual(s["password_policy"]["min_length"], 8)
+        st, body, _ = self.call("POST", "/v1/auth/password", {"current_password": "Wrong-Pass-1!", "new_password": "Brand-New-9x!"}, cookie=cookie)
+        self.assertEqual((st, body["error"]), (403, "INVALID_CREDENTIALS"))   # not 401: the UI must not log out
+        st, body, _ = self.call("POST", "/v1/auth/password", {"current_password": self.pw, "new_password": "Ab1!x"}, cookie=cookie)
+        self.assertEqual((st, body["error"]), (400, "PASSWORD_POLICY"))
+        self.assertTrue(any("8 characters" in x for x in body["problems"]), body)
+        st, body, _ = self.call("POST", "/v1/auth/password", {"current_password": self.pw, "new_password": "Brand-New-9x!"}, cookie=cookie)
+        self.assertEqual((st, body["changed"]), (200, True))
+        self.assertEqual(self.call("GET", "/v1/auth/session", cookie=cookie)[0], 200)      # this session kept
+        self.assertEqual(self.call("GET", "/v1/auth/session", cookie=other)[0], 401)       # other sessions ended
+        self.assertEqual(self.call("POST", "/v1/auth/login", {"username": "alice", "password": self.pw})[0], 401)
+        self.assertEqual(self.call("POST", "/v1/auth/login", {"username": "alice", "password": "Brand-New-9x!"})[0], 200)
+        st, body, _ = self.call("POST", "/v1/auth/password", {"current_password": "Brand-New-9x!", "new_password": self.pw}, cookie=cookie)
+        self.assertEqual(st, 400)                                                          # history: no reuse
+        self.assertFalse(any("Brand-New-9x!" in str(tuple(r)) for r in self.conn.execute("SELECT * FROM audit_events")))
+
+    def test_expired_password_can_be_changed_without_session(self):
+        st, body, _ = self.call("POST", "/v1/auth/password", {"username": "alice", "current_password": self.pw, "new_password": "Brand-New-9x!"})
+        self.assertEqual(st, 200)
+        st, body, _ = self.call("POST", "/v1/auth/password", {"username": "alice", "current_password": "bad", "new_password": "Brand-New-9y!"})
+        self.assertEqual(st, 403)
+
     def test_engine_release_catalog_route(self):
         _, _, h = self.call("POST", "/v1/auth/login", {"username": "alice", "password": self.pw})
         st, cat, _ = self.call("GET", "/v1/catalog/engine-releases/kubespray", cookie=h["Set-Cookie"].split(";")[0])

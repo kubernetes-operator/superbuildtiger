@@ -990,7 +990,7 @@ async function call(method,path,body){
   const opt={method,credentials:'same-origin',headers:{}};
   if(body!==undefined){opt.headers['Content-Type']='application/json';opt.body=JSON.stringify(body);}
   const r=await fetch(path,opt);let data=null;try{data=await r.json();}catch(e){}
-  if(r.status===401&&!path.startsWith('/v1/auth/login')&&API.on){API.autosync=false;showLogin('세션이 만료되었거나 로그인이 필요합니다.');}
+  if(r.status===401&&!path.startsWith('/v1/auth/login')&&!path.startsWith('/v1/auth/password')&&API.on){API.autosync=false;showLogin('세션이 만료되었거나 로그인이 필요합니다.');}
   if(!r.ok){const err=new Error((data&&data.message)||('HTTP '+r.status));err.status=r.status;err.data=data;throw err;}
   return data;
 }
@@ -1073,9 +1073,40 @@ function showLogin(msg){
   el('v9-login-form').onsubmit=async ev=>{ev.preventDefault();const btn=el('v9-login-submit');btn.disabled=true;
     try{const r=await call('POST','/v1/auth/login',{username:el('v9-login-user').value.trim(),password:el('v9-login-pass').value});
       el('v9-login-pass').value='';API.session=r;await afterLogin();}
-    catch(e){const map={INVALID_CREDENTIALS:'사용자 이름 또는 비밀번호가 올바르지 않습니다.',ACCOUNT_LOCKED:'로그인 실패가 반복되어 잠시 잠겼습니다. 나중에 다시 시도하세요.',PASSWORD_EXPIRED:'비밀번호가 만료되었습니다. 운영자에게 superbuildtiger user passwd 실행을 요청하세요.'};
-      el('v9-login-error').textContent=map[e.data&&e.data.error]||('로그인 실패: '+e.message);el('v9-login-pass').value='';btn.disabled=false;}};
+    catch(e){const map={INVALID_CREDENTIALS:'사용자 이름 또는 비밀번호가 올바르지 않습니다.',ACCOUNT_LOCKED:'로그인 실패가 반복되어 잠시 잠겼습니다. 나중에 다시 시도하세요.',PASSWORD_EXPIRED:'비밀번호가 만료되었습니다. 새 비밀번호로 변경하세요.'};
+      const code=e.data&&e.data.error;
+      if(code==='PASSWORD_EXPIRED'){const u=el('v9-login-user').value.trim();el('v9-login-pass').value='';showPasswordChange(u,map[code]);return;}
+      el('v9-login-error').textContent=map[code]||('로그인 실패: '+e.message);el('v9-login-pass').value='';btn.disabled=false;}};
 }
+/* password change (8+ chars; server enforces the full policy). expiredUser: change without a session (expired password) */
+function pwRules(){const p=(API.session&&API.session.password_policy)||{};return `최소 ${p.min_length||8}자 · 소문자/대문자/숫자/기호 중 ${p.min_character_classes||3}종 이상 · 사용자 이름 포함 불가 · 최근 ${p.history||5}개 재사용 불가`;}
+function showPasswordChange(expiredUser,msg){
+  const back=!expiredUser;
+  overlay(`<div class="kicker">계정</div><h2>비밀번호 변경</h2><p class="small">${expiredUser?`<b>${h(expiredUser)}</b> 계정의 비밀번호가 만료되었습니다. `:''}${h(pwRules())}</p>
+   <form id="v11-pw-form" autocomplete="off">
+    <div class="field"><label for="v11-pw-cur">현재 비밀번호</label><input id="v11-pw-cur" type="password" autocomplete="current-password" required></div>
+    <div class="field"><label for="v11-pw-new">새 비밀번호 (8자 이상)</label><input id="v11-pw-new" type="password" autocomplete="new-password" required></div>
+    <div class="field"><label for="v11-pw-new2">새 비밀번호 확인</label><input id="v11-pw-new2" type="password" autocomplete="new-password" required></div>
+    <div class="v9-row"><button type="submit" class="btn primary" id="v11-pw-submit">변경</button>${back?'<button type="button" class="btn" id="v11-pw-cancel">취소</button>':'<button type="button" class="btn" id="v11-pw-login">로그인으로</button>'}</div>
+    <div class="v9-err" id="v11-pw-error">${h(msg||'')}</div></form>`);
+  el('v11-pw-cur').focus();
+  if(back)el('v11-pw-cancel').onclick=closeOverlay;else el('v11-pw-login').onclick=()=>showLogin('');
+  el('v11-pw-form').onsubmit=async ev=>{ev.preventDefault();const err=el('v11-pw-error'),cur=el('v11-pw-cur').value,nw=el('v11-pw-new').value,nw2=el('v11-pw-new2').value;
+    if(nw.length<8){err.textContent='새 비밀번호는 8자 이상이어야 합니다.';return;}
+    if(nw!==nw2){err.textContent='새 비밀번호 확인이 일치하지 않습니다.';return;}
+    if(nw===cur){err.textContent='현재 비밀번호와 다른 비밀번호를 입력하세요.';return;}
+    const btn=el('v11-pw-submit');btn.disabled=true;
+    try{const body={current_password:cur,new_password:nw};if(expiredUser)body.username=expiredUser;
+      await call('POST','/v1/auth/password',body);
+      ['v11-pw-cur','v11-pw-new','v11-pw-new2'].forEach(i=>el(i).value='');
+      if(expiredUser){showLogin('비밀번호를 변경했습니다. 새 비밀번호로 로그인하세요.');}
+      else{closeOverlay();toast('비밀번호를 변경했습니다. 다른 곳의 로그인 세션은 종료되었습니다.');}
+    }catch(e){const code=e.data&&e.data.error;
+      err.textContent=code==='INVALID_CREDENTIALS'?'현재 비밀번호가 올바르지 않습니다.':code==='ACCOUNT_LOCKED'?'실패가 반복되어 잠시 잠겼습니다. 나중에 다시 시도하세요.':
+        code==='PASSWORD_POLICY'?'비밀번호 규칙 위반: '+pwProblems(e.data.problems):('변경 실패: '+e.message);btn.disabled=false;}};
+}
+function pwProblems(list){const ko={'characters required':'길이 부족','use at least':'문자 종류 부족(소문자/대문자/숫자/기호)','must not contain the username':'사용자 이름 포함','too few distinct':'서로 다른 문자가 너무 적음','must not reuse':'최근 사용한 비밀번호','must differ':'현재와 동일'};
+  return (list||[]).map(p=>{const k=Object.keys(ko).find(k=>p.includes(k));return k?ko[k]+' ('+p+')':p;}).join(', ');}
 async function afterLogin(){
   const ws=await call('GET','/v1/workspace/mockup-v0.8');
   renderUser();
@@ -1095,7 +1126,8 @@ async function afterLogin(){
 }
 function renderUser(){
   const bar=document.querySelector('.v7-workspace-bar');if(!bar)return;
-  let box=el('v9-user-box');if(!box){bar.insertAdjacentHTML('beforeend','<span class="v9-sync" id="v9-user-box"><span id="v9-sync-state">서버 연결</span><span class="tag" id="v9-user"></span><button type="button" class="btn small" id="v9-logout">로그아웃</button></span>');box=el('v9-user-box');
+  let box=el('v9-user-box');if(!box){bar.insertAdjacentHTML('beforeend','<span class="v9-sync" id="v9-user-box"><span id="v9-sync-state">서버 연결</span><span class="tag" id="v9-user"></span><button type="button" class="btn small" id="v11-passwd">비밀번호 변경</button><button type="button" class="btn small" id="v9-logout">로그아웃</button></span>');box=el('v9-user-box');
+    el('v11-passwd').onclick=()=>showPasswordChange(null);
     el('v9-logout').onclick=async()=>{API.autosync=false;clearTimeout(API.timer);try{await API.chain;await syncNow();}catch(e){}try{await call('POST','/v1/auth/logout',{});}catch(e){}API.known={};showLogin('로그아웃되었습니다.');};}
   el('v9-user').textContent=API.session?`${API.session.principal} · ${API.session.role}`:'';
 }
@@ -1366,7 +1398,7 @@ async function refreshBundleHistory(){
   const box=el('v10-history');if(!box||!API.on)return;const cl=cluster();
   if(!isServerId(cl.uid,'CLU')){box.innerHTML='';return;}
   try{const r=await call('GET',`/v1/clusters/${encodeURIComponent(cl.uid)}/bundles`);
-    box.innerHTML=r.items.length?`<table class="table"><thead><tr><th>번들</th><th>생성</th><th>클러스터</th><th>크기</th><th></th></tr></thead><tbody>${r.items.map(b=>`<tr><td><code>${h(b.bundle_id)}</code><br><span class="small">${h(b.state)} · ${h(b.mode)}</span></td><td>${h(b.created_at)}<br><span class="small">${h(b.created_by)}</span></td><td>${b.clusters.map(c=>h(c.name)+' ('+h(c.engine_release)+' · K8s '+h(c.kube_version)+')').join('<br>')}</td><td>${fmtSize(b.size)}</td><td>${b.file_present?`<a class="btn small" href="${h(b.links.download)}" download="${h(b.filename)}">다운로드</a>`:'<span class="small">파일 없음</span>'}${b.state==='READY'?` <button type="button" class="btn small" data-v10-readme="${h(b.bundle_id)}">설명서</button>`:''}</td></tr>`).join('')}</tbody></table>`:'<div class="small">아직 생성한 번들이 없습니다.</div>';
+    box.innerHTML=r.items.length?`<table class="table"><thead><tr><th>번들</th><th>생성</th><th>클러스터</th><th>크기</th><th></th></tr></thead><tbody>${r.items.map(b=>`<tr><td><code>${h(b.bundle_id)}</code><br><span class="small">${h(b.state)}${b.state==='BUILDING'?' '+h(b.percent)+'%':''} · ${h(b.mode)}</span></td><td>${h(b.created_at)}<br><span class="small">${h(b.created_by)}</span></td><td>${b.state==='BUILDING'?'<span class="small">'+h(b.stage)+'</span>':b.clusters.map(c=>h(c.name)+' ('+h(c.engine_release)+' · K8s '+h(c.kube_version)+')').join('<br>')}</td><td>${b.state==='BUILDING'?'-':fmtSize(b.size)}</td><td>${b.file_present?`<a class="btn small" href="${h(b.links.download)}" download="${h(b.filename)}">다운로드</a>`:'<span class="small">파일 없음</span>'}${b.state==='READY'?` <button type="button" class="btn small" data-v10-readme="${h(b.bundle_id)}">설명서</button>`:''}</td></tr>`).join('')}</tbody></table>`:'<div class="small">아직 생성한 번들이 없습니다.</div>';
     box.querySelectorAll('[data-v10-readme]').forEach(btn=>btn.onclick=()=>{const b=r.items.find(x=>x.bundle_id===btn.dataset.v10Readme);if(b)showReadme(b);});
   }catch(e){box.innerHTML=`<div class="small">이력 조회 실패: ${h(e.message)}</div>`;}
 }
@@ -1377,12 +1409,32 @@ async function buildBundle(){
   setBundleStatus(list[0].rd.mode==='airgap'?'설치 번들 생성 중… (오프라인 자산을 묶는 중이라 크기에 따라 수 분 걸릴 수 있습니다)':'설치 번들 생성 중…');
   try{const body={cluster_ids:list.map(x=>x.id),mode:list[0].rd.mode,bastion_os:API.bastionOs,accept_unverified_release:el('v10-ack').checked};
     if(list.length===1)body.spec_revision=list[0].rd.spec_revision;else body.spec_revisions=Object.fromEntries(list.map(x=>[x.id,x.rd.spec_revision]));
-    const b=await call('POST','/v1/bundles',body);
+    body.async=true;
+    let b=await call('POST','/v1/bundles',body);
+    if(b.state==='BUILDING'){refreshBundleHistory();b=await pollBundle(b);}
+    if(b.state!=='READY')throw Object.assign(new Error(b.error||'번들 생성 실패'),{data:null});
     renderBundle(b);setBundleStatus(`설치 번들 생성 완료 (${b.bundle_id}). 다운로드하거나 서버 경로에서 복사하세요.`);refreshBundleHistory();
   }catch(e){
     if(e.data&&e.data.error==='BUNDLE_NOT_READY'&&e.data.details){const bc=e.data.details.bundle_checks||[];el('v10-readiness').insertAdjacentHTML('beforeend',`<div class="v10-cl"><b>번들 공통 점검</b>${checksHtml({checks:bc})}</div>`);}
     setBundleStatus('생성 실패: '+e.message,true);
   }finally{btn.disabled=false;}
+}
+function renderProgress(b){
+  const pct=Math.max(0,Math.min(100,b.percent||0));
+  el('v10-result').innerHTML=`<div class="v10-progress" id="v10-progress"><div class="between"><b>설치 번들 생성 중 · <span id="v10-progress-pct">${pct}</span>%</b><span class="small"><code>${h(b.bundle_id)}</code></span></div>
+   <div style="height:12px;border-radius:6px;background:#e7e7e7;overflow:hidden;margin:6px 0" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${pct}"><div id="v10-progress-bar" style="height:100%;width:${pct}%;background:#d71920;transition:width .4s"></div></div>
+   <div class="small" id="v10-progress-stage">${h(b.stage||'')}</div></div>`;
+}
+async function pollBundle(b){
+  const t0=Date.now();
+  while(b.state==='BUILDING'){
+    renderProgress(b);
+    const el_=Math.round((Date.now()-t0)/1000),eta=b.percent>5?Math.round(el_*(100-b.percent)/Math.max(1,b.percent-0)):null;
+    setBundleStatus(`설치 번들 생성 중 ${b.percent||0}% · ${b.stage||''} · 경과 ${el_}s${eta!==null?' · 남은 시간 약 '+eta+'s':''}`);
+    await new Promise(r=>setTimeout(r,1000));
+    b=await call('GET',b.links.self);
+  }
+  return b;
 }
 function addBundlePanel(){
   const anchor=document.querySelector('#view-builder > .v8-banner')||el('v9-api-panel');if(!anchor||el('v10-panel'))return;

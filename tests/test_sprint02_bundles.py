@@ -20,6 +20,8 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+# installer code under test must never touch the real /etc/hosts
+os.environ["PLAYCE_HOSTS_FILE"] = str(Path(tempfile.mkdtemp(prefix="sbt-hosts-")) / "hosts")
 sys.path.insert(0, str(ROOT / "src"))
 from superbuildtiger.api import make_server  # noqa: E402
 from superbuildtiger.assets import AssetStore  # noqa: E402
@@ -164,7 +166,8 @@ class TestReadiness(BundleCase):
         _, cl = self.cluster(host=None, inventory={"ssh_user": "", "nodes": NODES[:2]}, cni="other")
         r = self.s.bundle_readiness(ALICE, cl["id"])
         self.assertFalse(r["ready"])
-        self.assertTrue({"INVENTORY", "CNI", "OFFLINE_ASSETS"} <= self.codes(r), r["blockers"])
+        self.assertTrue({"CNI", "OFFLINE_ASSETS"} <= self.codes(r), r["blockers"])
+        self.assertIn("NODE_COUNT", {c["code"] for c in r["checks"] if c["severity"] == "warning"})   # 2 of 5 nodes: warning only
         # SSH user / Bastion address left blank are site inputs (asked by install.sh), not blockers
         self.assertFalse({"SSH_USER", "BASTION_HOST"} & self.codes(r))
         site = next(c for c in r["checks"] if c["code"] == "SITE_INPUT")
@@ -176,12 +179,23 @@ class TestReadiness(BundleCase):
         self.assertEqual(cm.exception.code, "BUNDLE_NOT_READY")
         self.assertFalse((self.tmp / "bundles").exists())
 
-    def test_even_control_plane_and_duplicate_ip_rejected(self):
+    def test_even_control_plane_warns_and_duplicate_ip_rejected(self):
         bad = [dict(NODES[0]), dict(NODES[1]), {"name": "wk-01", "ip": "10.0.0.11", "roles": ["worker"]}]
         _, cl = self.cluster(nodes={"control_plane": 2, "workers": 1}, inventory={"ssh_user": "playce", "nodes": bad})
-        msg = next(c["message"] for c in self.s.bundle_readiness(ALICE, cl["id"])["blockers"] if c["code"] == "INVENTORY")
-        self.assertIn("홀수", msg)
+        r = self.s.bundle_readiness(ALICE, cl["id"])
+        msg = next(c["message"] for c in r["blockers"] if c["code"] == "INVENTORY")
         self.assertIn("IP 중복", msg)
+        odd = next(c for c in r["checks"] if c["code"] == "ETCD_ODD")
+        self.assertEqual((odd["severity"], odd["ok"]), ("warning", True))
+
+    def test_node_count_differing_from_design_is_a_warning_not_a_blocker(self):
+        nodes = [dict(NODES[0]), {"name": "wk-01", "ip": "10.0.0.21", "roles": ["worker"]}]
+        _, cl = self.cluster(nodes={"control_plane": 3, "workers": 2}, inventory={"ssh_user": "playce", "nodes": nodes})
+        r = self.s.bundle_readiness(ALICE, cl["id"])
+        self.assertNotIn("INVENTORY", {c["code"] for c in r["blockers"]}, r["blockers"])
+        cnt = next(c for c in r["checks"] if c["code"] == "NODE_COUNT")
+        self.assertEqual(cnt["severity"], "warning")
+        self.assertIn("설계 3대 → 입력 1대", cnt["message"])
 
     def test_unconfirmed_draft_and_non_kubespray_blocked(self):
         _, cl = self.cluster(engine="kubeadm")
@@ -403,6 +417,7 @@ class TestSiteInputs(BundleCase):
         ctx.state["clusters"]["prod-a"]["ssh_key"] = str(key)
         answers = iter([
             "10.0.0.5",                                   # Bastion address
+            "",                                           # keep the design's node counts
             "cp-01", "10.0.0.11", "cp-02", "10.0.0.12",
             "BAD_NAME", "cp-03", "10.0.0.11", "10.0.0.13",  # invalid name / duplicate IP are re-asked
             "", "10.0.0.21",                              # wk-01 keeps its bundled name
@@ -615,6 +630,77 @@ class TestDeployNode(BundleCase):
         self.assertTrue(m.setup_repository(ctx))
         self.assertEqual((ctx.ep["repo_mode"], ctx.files_base()), ("existing-local", f"http://127.0.0.1:{fport}"))
 
+    def test_second_run_reuses_configured_repository_and_registry(self):
+        """install_playcekube after install.sh: already configured endpoints are reused, nothing is recreated."""
+        if not shutil.which("curl"):
+            self.skipTest("curl not available")
+        m, ctx = self.mod, self.ctx
+        ctx.rt = "podman"
+        m.running = lambda ctx, name: True
+
+        def no_rt(*a, **k):
+            raise AssertionError("container must not be recreated: %r" % (a,))
+        m.rt = no_rt
+        ctx.state["bastion_host"] = "127.0.0.1"
+        rport = self.serve({"/v2/": "{}"})
+        fport = self.serve({"/healthz": "playce-repo-ok", "/playce-repo.json": json.dumps({"bundles": [self.b["bundle_id"]]})})
+        ctx.ep.update(registry_mode="local", registry=f"127.0.0.1:{rport}", registry_port=rport, push_host=f"localhost:{rport}",
+                      repo_mode="local", files_base=f"http://127.0.0.1:{fport}", files_port=fport)
+        self.answer("", "")                        # "reconfigure?" → default no
+        self.assertTrue(m.setup_repository(ctx))
+        self.assertTrue(m.setup_registry(ctx))
+        self.assertEqual((ctx.ep["repo_mode"], ctx.ep["registry_mode"]), ("local", "local"))
+
+    def test_new_bundle_inherits_configured_deploy_node(self):
+        m = self.mod
+        prev = self.base / "playcekube/state/BND-OLDOLDOLD01.json"
+        prev.write_text(json.dumps({"bundle_id": "BND-OLDOLDOLD01", "bastion_host": "10.0.0.5", "steps": {"repo": True},
+                                    "endpoints": {"repo_mode": "local", "files_port": 8080, "registry_mode": "local",
+                                                  "registry": "10.0.0.5:5000", "registry_port": 5000},
+                                    "local_repo": {"key": "ubuntu-24.04"}, "pushed": {"localhost:5000": ["a:1"]}}))
+        Path(self.ctx.state_path).unlink()
+        ctx = m.Ctx(str(self.base))
+        self.assertEqual(ctx.state["inherited_from"], "BND-OLDOLDOLD01")
+        self.assertEqual((ctx.bastion, ctx.ep["registry"], ctx.state["local_repo"]["key"]), ("10.0.0.5", "10.0.0.5:5000", "ubuntu-24.04"))
+        self.assertNotIn("repo", ctx.state.get("steps", {}))     # assets of the new bundle are still added
+
+    def test_hosts_file_gets_deploy_node_and_cluster_nodes(self):
+        m, ctx = self.mod, self.ctx
+        hosts = self.tmp / "hosts"
+        hosts.write_text("127.0.0.1 localhost\n")
+        ctx.state["bastion_host"] = "10.0.0.5"
+        ctx.state["clusters"]["prod-a"]["nodes"] = [{"name": "cp-01", "ip": "10.0.0.11", "roles": ["control-plane"]}]
+        m.ensure_hosts_entry(ctx, str(hosts))
+        m.ensure_hosts_entry(ctx, str(hosts))         # idempotent
+        text = hosts.read_text()
+        self.assertEqual(text.count(m.HOSTS_BEGIN), 1)
+        self.assertIn("10.0.0.5 " + m.deploy_node_names()[0], text)
+        self.assertIn("10.0.0.11 cp-01", text)
+        self.assertTrue(text.startswith("127.0.0.1 localhost\n"))
+        self.assertEqual(m.deploy_node_hostvars(ctx)["ip"], "10.0.0.5")
+
+    def test_node_counts_can_change_on_site_and_ntp_defaults_to_deploy_node(self):
+        m, ctx = self.mod, self.ctx
+        st = ctx.state["clusters"]["prod-a"]
+        st["nodes"] = [{"name": "cp-01", "ip": "10.0.0.11", "roles": ["control-plane"]},
+                       {"name": "", "ip": "", "roles": ["control-plane"]}, {"name": "", "ip": "", "roles": ["control-plane"]},
+                       {"name": "wk-01", "ip": "10.0.0.21", "roles": ["worker"]}, {"name": "", "ip": "", "roles": ["worker"]}]
+        self.answer("1", "1")                          # control-plane 1, worker 1 (site has 2 servers, design 5)
+        m.ask_counts(ctx, "prod-a", st)
+        self.assertEqual([(n["name"], n["roles"]) for n in st["nodes"]], [("cp-01", ["control-plane"]), ("wk-01", ["worker"])])
+        st["ssh_user"] = "playce"
+        self.assertEqual(m.node_errors(ctx, "prod-a"), [])
+        self.assertIn("다릅니다", m.design_diff(m.cluster_def("prod-a"), st))
+        st["nodes"].append({"name": "cp-02", "ip": "10.0.0.12", "roles": ["control-plane"]})
+        self.assertEqual(m.node_errors(ctx, "prod-a"), [])                       # even etcd: warning only
+        self.assertTrue(m.node_warnings(ctx, "prod-a"))
+        self.assertEqual(m.suggest_name(st, {"roles": ["worker"]}, {"wk-01"}), "wk-02")
+        ctx.state["bastion_host"] = "10.0.0.5"
+        self.answer("")
+        self.assertEqual(m.ask_node_ntp(ctx), ["10.0.0.5"])
+        self.answer("-")
+        self.assertEqual(m.ask_node_ntp(ctx), [])
+
     def test_existing_external_repository_is_verified_by_bundle_id(self):
         if not shutil.which("curl"):
             self.skipTest("curl not available")
@@ -624,6 +710,32 @@ class TestDeployNode(BundleCase):
         self.assertTrue(m.setup_repository(ctx))
         self.assertEqual(ctx.ep["repo_mode"], "external")
         self.assertEqual(ctx.token_values()["PLAYCE_FILES_URL"], f"http://127.0.0.1:{port}/pc/kubernetes")
+
+
+class TestBundleProgress(BundleCase):
+    def test_async_build_reports_percent_until_ready(self):
+        make_asset_set(self.assets_root)
+        make_os_repo(self.assets_root)
+        _, cl = self.cluster()
+        seen = []
+        orig = self.s._job_progress
+        self.s._job_progress = lambda bid, pct, stage: (seen.append(pct), orig(bid, pct, stage))
+        b = self.s.create_bundle(ALICE, {"cluster_id": cl["id"], "accept_unverified_release": True, "async": True})
+        self.assertIn(b["state"], ("BUILDING", "READY"))
+        self.assertIn(b["bundle_id"], [x["bundle_id"] for x in self.s.list_bundles(ALICE, cl["id"])])
+        import time as _t
+        for _ in range(200):
+            b = self.s.get_bundle(ALICE, b["bundle_id"])
+            if b["state"] != "BUILDING":
+                break
+            self.assertTrue(0 <= b["percent"] <= 100)
+            _t.sleep(0.05)
+        self.assertEqual((b["state"], b["percent"]), ("READY", 100))
+        self.assertTrue(b["file_present"])
+        self.assertEqual(seen, sorted(seen))
+        self.assertTrue(seen[0] <= 5 and seen[-1] >= 98, seen)
+        with self.assertRaises(Exception):
+            self.s.get_bundle(Principal("mallory", can_create_customers=True), b["bundle_id"])
 
 
 class TestBundleReadmeApi(BundleCase):

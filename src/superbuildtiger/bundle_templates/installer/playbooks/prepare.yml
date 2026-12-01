@@ -192,6 +192,9 @@
         path: /etc/hosts
         marker: "# {mark} PLAYCE KUBE NODES"
         block: |
+          {% if playce_deploy_node is defined and playce_deploy_node.ip %}
+          {{ playce_deploy_node.ip }} {{ playce_deploy_node.names | join(' ') }}
+          {% endif %}
           {% for h in groups['k8s_cluster'] %}
           {{ hostvars[h]['ip'] }} {{ h }}
           {% endfor %}
@@ -219,22 +222,10 @@
       when: playce_selinux_permissive | bool and ansible_os_family == 'RedHat'
       failed_when: false
 
-    - name: chrony servers
-      ansible.builtin.copy:
-        dest: "{{ '/etc/chrony/conf.d/playce.conf' if ansible_os_family == 'Debian' else '/etc/chrony.d/playce.conf' }}"
-        content: |
-          {% for s in playce_ntp_servers %}
-          server {{ s }} iburst
-          {% endfor %}
-        mode: "0644"
-      when: playce_ntp_servers | length > 0
-      register: playce_chrony
-
-    - name: Restart chrony
-      ansible.builtin.systemd: {name: "{{ 'chrony' if ansible_os_family == 'Debian' else 'chronyd' }}", state: restarted, enabled: true}
-      when: playce_chrony is changed
-      failed_when: false
-
     - name: Summary
       ansible.builtin.debug:
         msg: "{{ inventory_hostname }} prepared: {{ ansible_distribution }} {{ ansible_distribution_version }}, kernel {{ ansible_kernel }}, swap off, modules + sysctl applied"
+
+# NTP: every node → Deploy Node (chrony). Same playbook runs again after the cluster is installed.
+- name: NTP
+  ansible.builtin.import_playbook: ntp.yml

@@ -1,0 +1,69 @@
+---
+# Playce Kube — node time sync: every node uses the Deploy Node (or the site NTP servers given) via chrony.
+# Run by playce_installer at node preparation and again after the cluster is installed.
+# Vars: playce_ntp_servers (list; default = the Deploy Node), playce_backup_dir.
+- name: Playce Kube — NTP (chrony) → Deploy Node
+  hosts: k8s_cluster
+  become: true
+  gather_facts: true
+  any_errors_fatal: false
+  vars:
+    playce_backup_dir: /etc/playce-backup
+    playce_chrony_conf: "{{ '/etc/chrony/chrony.conf' if ansible_os_family == 'Debian' else '/etc/chrony.conf' }}"
+    playce_chrony_svc: "{{ 'chrony' if ansible_os_family == 'Debian' else 'chronyd' }}"
+  tasks:
+    - name: chrony config present
+      ansible.builtin.stat: {path: "{{ playce_chrony_conf }}"}
+      register: playce_chrony_stat
+
+    - name: chrony not installed (warning)
+      ansible.builtin.debug:
+        msg: "{{ playce_chrony_conf }} 없음 — chrony 패키지가 설치되지 않았습니다 (노드 준비 단계 확인)"
+      when: not playce_chrony_stat.stat.exists
+
+    - name: Backup original chrony.conf (once)
+      ansible.builtin.copy:
+        src: "{{ playce_chrony_conf }}"
+        dest: "{{ playce_backup_dir }}/chrony.conf.orig"
+        remote_src: true
+        force: false
+        mode: "0644"
+      when: playce_chrony_stat.stat.exists and playce_ntp_servers | length > 0
+
+    - name: Disable default pool/server lines (unreachable in air-gap; only the Deploy Node is used)
+      ansible.builtin.replace:
+        path: "{{ playce_chrony_conf }}"
+        # every pool/server line except the Deploy Node ones in our block (chrony has no inline comments)
+        regexp: "^(pool|server)\\s+(?!(?:{{ playce_ntp_servers | map('regex_escape') | join('|') }})\\s)(.*)$"
+        replace: '# \1 \2'
+      when: playce_chrony_stat.stat.exists and playce_ntp_servers | length > 0
+      register: playce_chrony_pool
+
+    - name: NTP servers → Deploy Node
+      ansible.builtin.blockinfile:
+        path: "{{ playce_chrony_conf }}"
+        marker: "# {mark} PLAYCE KUBE NTP"
+        block: |
+          {% for s in playce_ntp_servers %}
+          server {{ s }} iburst
+          {% endfor %}
+          makestep 1.0 3
+      when: playce_chrony_stat.stat.exists and playce_ntp_servers | length > 0
+      register: playce_chrony_block
+
+    - name: Restart chrony
+      ansible.builtin.systemd: {name: "{{ playce_chrony_svc }}", state: restarted, enabled: true}
+      when: playce_chrony_pool is changed or playce_chrony_block is changed
+      failed_when: false
+
+    - name: Step the clock to the Deploy Node now
+      ansible.builtin.shell: "sleep 3; chronyc -a makestep >/dev/null 2>&1; chronyc -n sources 2>/dev/null | tail -n +3"
+      register: playce_chrony_src
+      changed_when: false
+      failed_when: false
+      when: playce_chrony_stat.stat.exists and playce_ntp_servers | length > 0
+
+    - name: NTP sources
+      ansible.builtin.debug:
+        msg: "{{ inventory_hostname }} NTP → {{ playce_ntp_servers | join(', ') }} · {{ (playce_chrony_src.stdout_lines | default([])) | join(' | ') }}"
+      when: playce_ntp_servers | length > 0

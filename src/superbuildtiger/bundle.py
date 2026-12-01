@@ -24,6 +24,7 @@ import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Callable
 
 from .assets import AssetSet, AssetStore, norm_kube
 from .builder import OS_TARGETS, PLAYCE_PACKAGES, os_key_for
@@ -277,14 +278,18 @@ def check_readiness(spec: dict, design: dict, *, confirmed: bool, release_line: 
         errs.append("설치 대상 노드 구성(역할별 대수)이 없습니다 — 이름·IP는 비워 두면 현장에서 입력합니다")
     elif not cps:
         errs.append("control-plane 노드가 최소 1대 필요합니다")
-    elif len(cps) % 2 == 0:
-        errs.append(f"control-plane(etcd) {len(cps)}대: 홀수여야 합니다")
     total_want = sum(int(want.get(k) or 0) for k in ("control_plane", "workers", "network", "infra"))
-    if nodes and cp_n and len(cps) != cp_n:
-        errs.append(f"설계상 Control Plane {cp_n}대 ≠ 입력 {len(cps)}대")
-    if nodes and total_want and len(nodes) != total_want:
-        errs.append(f"설계상 노드 {total_want}대 ≠ 입력 {len(nodes)}대 (설계 또는 노드 목록을 맞추세요)")
     r.add("INVENTORY", not errs, "; ".join(errs) if errs else f"노드 {len(nodes)}대 (control-plane {len(cps)})")
+    # node counts may differ from the design (site changes) — warn, the installer lets the site adjust them again
+    diffs = []
+    if nodes and cp_n and len(cps) != cp_n:
+        diffs.append(f"Control Plane 설계 {cp_n}대 → 입력 {len(cps)}대")
+    if nodes and total_want and len(nodes) != total_want:
+        diffs.append(f"전체 노드 설계 {total_want}대 → 입력 {len(nodes)}대")
+    if diffs:
+        r.add("NODE_COUNT", True, "설계와 노드 수가 다릅니다 (진행 가능 · 현장 인스톨러에서 다시 조정 가능): " + ", ".join(diffs), "warning")
+    if len(cps) > 1 and len(cps) % 2 == 0:
+        r.add("ETCD_ODD", True, f"control-plane(etcd) {len(cps)}대: 홀수(1·3·5) 권장 — 짝수는 장애 허용 수가 늘지 않습니다", "warning")
     su = inv["ssh_user"]
     if su:
         r.add("SSH_USER", bool(_USER.match(su)), f"SSH 사용자 {su}" if _USER.match(su) else f"SSH 사용자 {su!r} 형식 오류")
@@ -487,6 +492,19 @@ class BuiltBundle:
     manifest: dict
 
 
+class _ProgressReader:
+    """File wrapper for tarfile.addfile that reports bytes read."""
+
+    def __init__(self, fh, cb):
+        self.fh, self.cb = fh, cb
+
+    def read(self, n=-1):
+        b = self.fh.read(n)
+        if b:
+            self.cb(len(b))
+        return b
+
+
 class _HashWriter(io.RawIOBase):
     def __init__(self, f):
         self.f, self.h, self.n = f, hashlib.sha256(), 0
@@ -556,7 +574,11 @@ def readme_name(filename: str) -> str:
 
 def build_bundle(*, bundle_id: str, items: list[ClusterInput], mode: str, bastion_os: str | None, out_dir: Path,
                  created_by: str, accept_unverified_release: bool, label: str | None = None,
-                 bastion_repo: AssetSet | None = None) -> BuiltBundle:
+                 bastion_repo: AssetSet | None = None,
+                 progress: Callable[[int, str], None] | None = None) -> BuiltBundle:
+    """progress(percent 0-100, stage) is called while building (bundle size dominated by the asset copy)."""
+    progress = progress or (lambda pct, stage: None)
+    progress(1, "설계·인벤토리 렌더링")
     if not items or any(not i.readiness.ready for i in items):
         raise ValueError("readiness checks failed; refusing to build")
     first = items[0].spec
@@ -678,6 +700,17 @@ def build_bundle(*, bundle_id: str, items: list[ClusterInput], mode: str, bastio
     sums += [f"{f['sha256']}  {p}" for p, (_, f) in sorted(assets.items())]
     files["SHA256SUMS"] = ("\n".join(sums) + "\n").encode()
 
+    progress(5, "번들 파일 쓰기 준비")
+    total = sum(len(b) for b in files.values()) + sum(src.stat().st_size for src, _ in assets.values()) or 1
+    done = [0, -1]
+
+    def advance(n, stage):
+        done[0] += n
+        pct = 5 + int(93 * done[0] / total)
+        if pct != done[1]:
+            done[1] = pct
+            progress(min(pct, 98), stage)
+
     out_dir.mkdir(parents=True, exist_ok=True)
     filename = f"{top}-{bundle_id}.{'tar' if mode == 'airgap' else 'tar.gz'}"
     final, tmp = out_dir / filename, out_dir / (filename + ".part")
@@ -693,11 +726,13 @@ def build_bundle(*, bundle_id: str, items: list[ClusterInput], mode: str, bastio
                 ti.size, ti.mtime = len(b), now
                 ti.mode = 0o755 if p in ("install.sh", "installer/playce_installer.py") else 0o644
                 tf.addfile(ti, io.BytesIO(b))
+                advance(len(b), "설치 프로그램·설정 파일")
             for p, (src, _) in sorted(assets.items()):
                 ti = tarfile.TarInfo(f"{top}/{p}")
                 ti.size, ti.mtime, ti.mode = src.stat().st_size, now, 0o644
                 with open(src, "rb") as fh:
-                    tf.addfile(ti, fh)
+                    tf.addfile(ti, _ProgressReader(fh, lambda n, p=p: advance(n, "오프라인 자산 " + p.split("/")[-1])))
+    progress(99, "체크섬·설명서 저장")
     os.replace(tmp, final)
     sha = hw.h.hexdigest()
     (out_dir / (filename + ".sha256")).write_text(f"{sha}  {filename}\n", encoding="utf-8")

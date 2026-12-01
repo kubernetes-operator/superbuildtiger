@@ -123,6 +123,7 @@ assert(ready.startsWith('READY'), 'readiness: ' + ready + ' / ' + await page.loc
 assert(await page.locator('#v10-ack-row').isVisible(), 'unverified release ack shown');
 await page.check('#v10-ack');
 await page.click('#v10-build');
+await page.waitForFunction(() => document.getElementById('v10-progress') || document.getElementById('v10-bundle-state'), null, { timeout: 30000 });
 await page.waitForSelector('#v10-bundle-state', { timeout: 30000 });
 assert((await page.locator('#v10-bundle-state').innerText()).includes('READY · installable=true'), 'bundle ready');
 await page.locator('#v10-panel').screenshot({ path: `${outDir}/sprint02-bundle.png` });
@@ -179,6 +180,23 @@ await page.waitForFunction(() => /서버 저장됨/.test(document.getElementById
 const after = await api('GET', `/v1/clusters/${activeId}/draft`);
 assert(after.body.revision === bump.body.revision + 1, 'overwrite created a new revision (history kept)');
 step(`conflict: 409 detected, user chose overwrite → revision ${after.body.revision} (rev ${confirmedRev}..${bump.body.revision} kept)`);
+
+// 6b. Password change (8+ chars, policy enforced server-side; throwaway account)
+await page.click('#v11-passwd');
+await page.waitForSelector('#v11-pw-form');
+await page.fill('#v11-pw-cur', PASS); await page.fill('#v11-pw-new', 'short'); await page.fill('#v11-pw-new2', 'short');
+await page.click('#v11-pw-submit');
+assert((await page.locator('#v11-pw-error').innerText()).includes('8자'), 'client-side 8-char rule');
+await page.fill('#v11-pw-cur', 'wrong-Current-1'); await page.fill('#v11-pw-new', 'Fresh-Pass-42x'); await page.fill('#v11-pw-new2', 'Fresh-Pass-42x');
+await page.click('#v11-pw-submit');
+await page.waitForFunction(() => (document.getElementById('v11-pw-error')?.textContent || '').includes('현재 비밀번호'), null, { timeout: 5000 });
+assert(await page.locator('#v9-login-form').count() === 0, 'wrong current password does not log out');
+await page.fill('#v11-pw-cur', PASS);
+await page.click('#v11-pw-submit');
+await page.waitForSelector('#v11-pw-form', { state: 'detached', timeout: 5000 });
+assert((await api('POST', '/v1/auth/login', { username: USER, password: PASS })).status === 401, 'old password refused');
+assert((await api('POST', '/v1/auth/login', { username: USER, password: 'Fresh-Pass-42x' })).status === 200, 'new password works');
+step('password change: 8-char rule, wrong current password kept session, new password works');
 
 // 7. Logout
 await page.click('#v9-logout');

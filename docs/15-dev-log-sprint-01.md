@@ -179,3 +179,20 @@
 - 컨테이너 테스트 환경 한계(실서버에는 해당 없음, 테스트 번들에만 적용): 호스트 swap·커널 config 노출, docker의 /etc/hostname·
   hosts·resolv.conf bind mount, 중첩 netns의 nf_conntrack_max, Cilium agent의 bpffs/hostbin 마운트. Cilium agent·CoreDNS의 Ready는
   실제 VM/서버에서 확인 필요.
+
+## Sprint 03e — 현장 설치 테스트 피드백 반영
+
+- **비밀번호 변경**: `POST /v1/auth/password`(현재 비밀번호 확인, 8자 이상 + 기존 정책: 문자 종류 3종·사용자명 금지·최근 5개 재사용 금지),
+  로그인 바의 「비밀번호 변경」, 만료된 비밀번호는 로그인 화면에서 바로 변경. 성공 시 그 사용자의 다른 세션 종료.
+- **번들 생성 진행률**: `POST /v1/bundles {async:true}` → `202 BUILDING`, 백그라운드 생성, `percent`·`stage`(기록 바이트 기준) 폴링,
+  UI 진행 막대·경과/남은 시간, 생성 이력에도 진행률 표시.
+- **노드 수량 변경 허용**: 준비 상태 점검에서 설계와 노드 수가 달라도 통과(`NODE_COUNT` 경고), 짝수 control-plane은 `ETCD_ODD` 경고.
+  인스톨러는 입력 시작 시 역할별 노드 수 변경, 설정 화면 `n`(역할별 노드 수), 짝수 etcd는 경고만, 새 노드 이름 자동 제안.
+- **재실행 시 재구성 방지**: `install_playcekube`/새 번들 실행에서 이미 구성된 저장소·레지스트리(응답 확인)·로컬 OS 저장소·NTP를
+  그대로 사용(다시 구성 여부 기본 "아니오"), 동작 중인 playce-repository 컨테이너를 지우고 다시 만들던 결함 수정, 새 번들은 이전
+  번들 상태(endpoints·bastion·local_repo·pushed·ntp)를 이어받음, 등록 기록이 있어도 레지스트리에 없는 이미지는 다시 등록.
+- **/etc/hosts**: Deploy Node 자기 hostname → Deploy Node IP, 입력한 클러스터 노드를 관리 블록으로 등록. 노드의 /etc/hosts에도
+  Deploy Node hostname 등록.
+- **NTP**: Deploy Node 구성 단계에서 chrony를 노드용 NTP 서버로 설정(상위 NTP에 동기화되어 있으면 그 시간, 없으면 현재 시간 기준
+  `local stratum 10`, 시간 확인·수동 입력·현장 NTP 주소 입력 가능), UDP 123 방화벽. 노드 준비 시 모든 노드 chrony → Deploy Node
+  (기존 pool/server 주석 처리, `ntp.yml`), 클러스터 설치 후 다시 적용하고 노드별 소스 출력, `install.sh ntp <클러스터>`.

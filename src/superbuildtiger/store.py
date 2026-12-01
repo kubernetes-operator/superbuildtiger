@@ -118,6 +118,8 @@ class Store:
             releases = {"kubespray": ks} if ks else {}
         self.releases = releases
         self._lock = threading.RLock()
+        self._jobs_lock = threading.Lock()
+        self._bundle_jobs: dict[str, dict] = {}   # background bundle builds (in memory; DB row on completion)
 
     # ------------------------------------------------------------------ infra
     def _tx(self):
@@ -932,12 +934,44 @@ class Store:
         bid = "BND-" + uuid.uuid4().hex[:12].upper()
         bastion_repo = self.assets.find_os_repo(bastion_os, items[0].spec["cluster"].get("arch") or "amd64") \
             if mode == "airgap" and bastion_os else None
+        args = dict(p=p, bid=bid, ids=ids, rows=rows, items=items, mode=mode, bastion_os=bastion_os, accept=accept,
+                    label=body.get("label"), bastion_repo=bastion_repo, bchecks=bchecks)
+        if body.get("async") is True:
+            # long air-gap bundles: build in the background, GET /v1/bundles/{id} reports percent/stage
+            with self._jobs_lock:
+                self._bundle_jobs[bid] = {"bundle_id": bid, "cluster_id": ids[0], "cluster_ids": ids,
+                                          "customer_id": rows[0]["customer_id"], "mode": mode, "state": "BUILDING",
+                                          "percent": 0, "stage": "대기", "created_by": p.id, "created_at": _now(),
+                                          "error": None}
+            threading.Thread(target=self._build_bundle_job, kwargs=args, name="bundle-" + bid, daemon=True).start()
+            return self.get_bundle(p, bid)
+        return self._build_and_record(**args)
+
+    def _build_bundle_job(self, **args):
+        bid = args["bid"]
+        try:
+            self._build_and_record(**args)
+        except Exception as exc:  # pragma: no cover - defensive; recorded below
+            with self._jobs_lock:
+                self._bundle_jobs[bid].update(state="FAILED", error=f"{type(exc).__name__}: {exc}")
+            return
+        with self._jobs_lock:
+            self._bundle_jobs.pop(bid, None)      # DB row (READY/FAILED) is authoritative from here
+
+    def _job_progress(self, bid: str, pct: int, stage: str):
+        with self._jobs_lock:
+            j = self._bundle_jobs.get(bid)
+            if j is not None:
+                j.update(percent=max(j["percent"], int(pct)), stage=stage)
+
+    def _build_and_record(self, *, p, bid, ids, rows, items, mode, bastion_os, accept, label, bastion_repo, bchecks):
         state, err, built = "READY", None, None
         try:
             built = bundle_mod.build_bundle(bundle_id=bid, items=items, mode=mode, bastion_os=bastion_os,
                                             out_dir=self.bundles_dir / bid, created_by=p.id,
-                                            accept_unverified_release=accept, label=body.get("label"),
-                                            bastion_repo=bastion_repo)
+                                            accept_unverified_release=accept, label=label,
+                                            bastion_repo=bastion_repo,
+                                            progress=lambda pct, stage: self._job_progress(bid, pct, stage))
         except (OSError, ValueError, KeyError) as exc:
             state, err = "FAILED", f"{type(exc).__name__}: {exc}"
         first = items[0]
@@ -963,6 +997,22 @@ class Store:
             raise NotFound("bundle not found")
         return b
 
+    def _job_view(self, j: dict) -> dict:
+        return {"bundle_id": j["bundle_id"], "cluster_id": j["cluster_id"], "customer_id": j["customer_id"],
+                "mode": j["mode"], "state": j["state"], "installable": False, "percent": j["percent"],
+                "stage": j["stage"], "error": j["error"], "filename": None, "size": None, "file_present": False,
+                "clusters": [], "nodes": [], "warnings": [], "created_by": j["created_by"], "created_at": j["created_at"],
+                "links": {"self": f"/v1/bundles/{j['bundle_id']}"}}
+
+    def _running_job(self, p: Principal, bid: str) -> dict | None:
+        with self._jobs_lock:
+            j = dict(self._bundle_jobs[bid]) if bid in self._bundle_jobs else None
+        if j is None:
+            return None
+        if not self._granted(p, j["customer_id"]):
+            raise NotFound("bundle not found")
+        return j
+
     def _bundle_view(self, b: dict) -> dict:
         manifest = json.loads(b["manifest_json"]) if b["manifest_json"] else None
         path = (self.bundles_dir / b["id"] / b["filename"]) if (self.bundles_dir and b["filename"]) else None
@@ -971,6 +1021,7 @@ class Store:
             "spec_revision": b["spec_revision"], "mode": b["mode"], "engine": b["engine"],
             "engine_release": b["engine_release"], "kubernetes_version": b["kubernetes_version"],
             "state": b["state"], "installable": bool(b["installable"]), "filename": b["filename"],
+            "percent": 100 if b["state"] == "READY" else None, "stage": "완료" if b["state"] == "READY" else "실패",
             "size": b["size"], "sha256": b["sha256"], "error": b["error"],
             "unverified_release_accepted": bool(b["unverified_release_accepted"]),
             "server_path": str(path.resolve()) if path else None,
@@ -986,11 +1037,21 @@ class Store:
         }
 
     def get_bundle(self, p: Principal, bid: str) -> dict:
-        return self._bundle_view(self._bundle_row(p, bid))
+        j = self._running_job(p, bid)
+        if j is not None and j["state"] == "BUILDING":
+            return self._job_view(j)
+        try:
+            return self._bundle_view(self._bundle_row(p, bid))
+        except NotFound:
+            if j is not None:          # FAILED before a row could be written
+                return self._job_view(j)
+            raise
 
     def list_bundles(self, p: Principal, cluster_id: str) -> list[dict]:
         self._scoped(p, "clusters", cluster_id, "cluster")
-        return [self._bundle_view(dict(r)) for r in
+        with self._jobs_lock:
+            jobs = [dict(j) for j in self._bundle_jobs.values() if cluster_id in j["cluster_ids"] and j["state"] == "BUILDING"]
+        return [self._job_view(j) for j in jobs] + [self._bundle_view(dict(r)) for r in
                 self._q("SELECT * FROM installer_bundles WHERE cluster_id=? OR manifest_json LIKE ? ORDER BY created_at DESC",
                         (cluster_id, f'%"cluster_id": "{cluster_id}"%'))]
 

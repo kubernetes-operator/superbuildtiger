@@ -221,7 +221,10 @@ class Ctx(object):
             for d in (self.p.state_dir, self.p.logs):
                 if not os.path.isdir(d):
                     os.makedirs(d)
-        self.state = json.load(open(self.state_path)) if os.path.exists(self.state_path) else {}
+        fresh = not os.path.exists(self.state_path)
+        self.state = {} if fresh else json.load(open(self.state_path))
+        if fresh:
+            self.inherit_previous()
         self.state.setdefault("bundle_id", BUNDLE["bundle_id"])
         self.state.setdefault("bastion_host", BUNDLE["bastion"]["host"] or "")
         self.state.setdefault("endpoints", {})
@@ -233,6 +236,28 @@ class Ctx(object):
             st.setdefault("ssh_key", os.path.expanduser("~/.ssh/id_rsa"))
             st.setdefault("steps", {})
         self.save()
+
+    INHERIT = ("bastion_host", "endpoints", "local_repo", "pushed", "ntp")
+
+    def inherit_previous(self):
+        """A Deploy Node already configured by an earlier bundle (or an earlier run) keeps its repository,
+        registry, local OS repo and NTP settings — a new bundle must not configure them again."""
+        if not os.path.isdir(self.p.state_dir):
+            return
+        cands = [os.path.join(self.p.state_dir, f) for f in os.listdir(self.p.state_dir)
+                 if f.endswith(".json") and f != os.path.basename(self.state_path)]
+        for path in sorted(cands, key=os.path.getmtime, reverse=True):
+            try:
+                prev = json.load(open(path))
+            except (IOError, ValueError):
+                continue
+            if not (prev.get("steps") or {}).get("repo") and not (prev.get("endpoints") or {}).get("repo_mode"):
+                continue
+            for k in self.INHERIT:
+                if prev.get(k):
+                    self.state[k] = prev[k]
+            self.state["inherited_from"] = prev.get("bundle_id")
+            return
 
     def save(self):
         if not self.persist:
@@ -552,7 +577,7 @@ def cmd_env(ctx):
     tz = quiet_out(["timedatectl", "show", "-p", "Timezone", "--value"])
     src = quiet_out("chronyc -n sources 2>/dev/null | awk '/^\\^\\*/{print $2}'")
     add("시간", "NTP 동기화", "ok" if sync == "yes" else "warn",
-        ("동기화됨" if sync == "yes" else "미동기화/확인 불가") + (" · 소스 %s" % src if src else "") + (" · TZ %s" % tz if tz else "") +
+        ("동기화됨" if sync == "yes" else "미동기화/확인 불가 — 구성 단계에서 현재 시간을 기준으로 노드에 NTP 제공") + (" · 소스 %s" % src if src else "") + (" · TZ %s" % tz if tz else "") +
         " · " + datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
     # security
     se = quiet_out(["getenforce"])
@@ -918,9 +943,31 @@ health:
 """
 
 
+def configured_repository(ctx):
+    """Repository already set up on an earlier run/bundle and answering → reuse it as is."""
+    ep = ctx.ep
+    if not ep.get("repo_mode"):
+        if ctx.rt and running(ctx, "playce-repository"):
+            port = container_port(ctx, "playce-repository")
+            if port and http_get("http://127.0.0.1:%d/healthz" % port) == "playce-repo-ok":
+                ep.update(repo_mode="local", files_base="http://%s:%d" % (ctx.bastion, port), files_port=port)
+                ctx.save()
+                return True
+        return False
+    url = ctx.files_base()
+    if ep.get("repo_mode") != "external" and ep.get("files_port"):
+        url = "http://127.0.0.1:%d" % ep["files_port"]
+    return http_get(url + "/healthz") == "playce-repo-ok"
+
+
 def setup_repository(ctx):
     title("3-3. 파일·OS 저장소")
     ep = ctx.ep
+    if configured_repository(ctx):
+        ok("이미 구성된 저장소: %s (%s)" % (ctx.files_base(), {"local": "이 Deploy Node", "existing-local": "이 Deploy Node 기존 서비스",
+                                                          "external": "기존 저장소"}.get(ep.get("repo_mode"), ep.get("repo_mode"))))
+        if not yes("저장소를 다시 구성할까요? (아니오 = 그대로 사용)", False):
+            return verify_repository(ctx)
     print("  1) 이 Deploy Node에 구성 (nginx 컨테이너, 웹 루트 %s, 설정 %s)" % (ctx.p.repos, ctx.p.conf_repo))
     print("  2) 기존 저장소 사용 (이미 운영 중인 HTTP 저장소)")
     choice = ask("선택", "2" if ep.get("repo_mode") == "external" else "1", lambda v: None if v in ("1", "2") else "1 또는 2")
@@ -928,6 +975,11 @@ def setup_repository(ctx):
         port = ep.get("files_port") or BUNDLE["ports"]["files"]
         while True:
             mine = running(ctx, "playce-repository") and container_port(ctx, "playce-repository") == port
+            if mine and http_get("http://127.0.0.1:%d/healthz" % port) == "playce-repo-ok" and \
+                    not yes("playce-repository 컨테이너(:%d)가 동작 중입니다. 컨테이너를 다시 만들까요? (아니오 = 그대로 사용)" % port, False):
+                ep.update(repo_mode="local", files_base="http://%s:%d" % (ctx.bastion, port), files_port=port)
+                ctx.save()
+                return verify_repository(ctx)
             if mine or not port_in_use(port):
                 break
             meta = http_get("http://127.0.0.1:%d/playce-repo.json" % port)
@@ -1002,9 +1054,30 @@ def load_infra(ctx):
     ctx.save()
 
 
+def configured_registry(ctx):
+    ep = ctx.ep
+    if not ep.get("registry_mode"):
+        if ctx.rt and running(ctx, "playce-registry"):
+            port = container_port(ctx, "playce-registry")
+            if port and http_code("http://127.0.0.1:%d/v2/" % port) in ("200", "401"):
+                ep.update(registry_mode="local", registry="%s:%d" % (ctx.bastion, port), registry_scheme="http",
+                          registry_project="", push_host="localhost:%d" % port, registry_port=port)
+                ctx.save()
+                return True
+        return False
+    if ep.get("registry_mode") != "external" and ep.get("registry_port"):
+        return http_code("http://127.0.0.1:%d/v2/" % ep["registry_port"]) in ("200", "401")
+    return http_code(ctx.registry_url() + "/v2/") in ("200", "401")
+
+
 def setup_registry(ctx):
     title("3-4. 이미지 레지스트리")
     ep = ctx.ep
+    if configured_registry(ctx):
+        ok("이미 구성된 레지스트리: %s (%s)" % (ctx.registry_ref(), {"local": "이 Deploy Node", "existing-local": "이 Deploy Node 기존 서비스",
+                                                              "external": "기존 레지스트리"}.get(ep.get("registry_mode"), ep.get("registry_mode"))))
+        if not yes("레지스트리를 다시 구성할까요? (아니오 = 그대로 사용, 이미지는 없는 것만 등록)", False):
+            return True
     print("  1) 이 Deploy Node에 구성 (registry 컨테이너, 데이터 %s, 설정 %s)" % (ctx.p.data_registry, ctx.p.conf_registry))
     print("  2) 기존 레지스트리 사용 (Harbor / registry 등)")
     choice = ask("선택", "2" if ep.get("registry_mode") == "external" else "1", lambda v: None if v in ("1", "2") else "1 또는 2")
@@ -1102,6 +1175,24 @@ def push_images(ctx):
     dest = target + ("/" + proj if proj else "")
     pushed_all = ctx.state.setdefault("pushed", {})
     pushed = set(pushed_all.get(dest, []))
+    port = ctx.ep.get("registry_port")
+    if pushed and port and ctx.ep.get("registry_mode") in ("local", "existing-local"):
+        # recorded as pushed (earlier run/bundle) but gone from the registry (e.g. data wiped) → push again
+        gone = set()
+        for img in pushed:
+            ref = strip_registry(img)
+            repo, tag = (ref.rsplit(":", 1) + ["latest"])[:2] if ":" in ref.split("/")[-1] else (ref, "latest")
+            if proj:
+                repo = proj + "/" + repo
+            code = quiet_out(["curl", "-s", "-o", "/dev/null", "-m", "5", "-w", "%{http_code}", "-I",
+                              "-H", "Accept: application/vnd.oci.image.index.v1+json,application/vnd.oci.image.manifest.v1+json,"
+                              "application/vnd.docker.distribution.manifest.list.v2+json,application/vnd.docker.distribution.manifest.v2+json",
+                              "http://127.0.0.1:%d/v2/%s/manifests/%s" % (port, repo, tag)])
+            if code == "404":
+                gone.add(img)
+        if gone:
+            warn("레지스트리에 없는 이미지 %d개를 다시 등록합니다" % len(gone))
+            pushed -= gone
     for s in BUNDLE["asset_sets"]:
         todo = [i for i in s["images"] if i not in pushed]
         if not todo:
@@ -1158,6 +1249,75 @@ def ensure_kubespray(ctx, c):
     return ks
 
 
+CHRONY_BEGIN, CHRONY_END = "# BEGIN PLAYCE KUBE NTP SERVER", "# END PLAYCE KUBE NTP SERVER"
+
+
+def chrony_conf():
+    for c in ("/etc/chrony/chrony.conf", "/etc/chrony.conf"):
+        if os.path.exists(c):
+            return c
+    return None
+
+
+def ntp_synced():
+    """(synced, source) — a selected chrony source (^*) or timedatectl NTPSynchronized=yes."""
+    src = quiet_out("chronyc -n sources 2>/dev/null | awk '/^\\^\\*/{print $2}'")
+    if src:
+        return True, src
+    return quiet_out(["timedatectl", "show", "-p", "NTPSynchronized", "--value"]) == "yes", ""
+
+
+def setup_time_server(ctx):
+    """Deploy Node = NTP server for the cluster nodes. Upstream NTP if one is reachable; otherwise this
+    server's current clock is served (chrony 'local stratum 10'). Nodes are pointed here in node preparation
+    and again after the cluster is installed."""
+    title("3-6. 시간 동기화 (Deploy Node = 노드 NTP 서버)")
+    conf = chrony_conf()
+    if not conf:
+        warn("chrony가 없어 NTP 서버를 구성하지 못했습니다 (로컬 저장소에서 chrony 설치 필요) — 노드 시간은 각자 유지됩니다")
+        return
+    prev = ctx.state.get("ntp") or {}
+    if prev.get("configured") and CHRONY_BEGIN in open(conf).read() and \
+            not yes("NTP 서버 설정이 이미 있습니다 (%s). 다시 설정할까요?" % prev.get("mode_label", ""), False):
+        ok("기존 NTP 서버 설정 사용")
+        return
+    synced, src = ntp_synced()
+    servers = []
+    if synced:
+        ok("NTP 동기화됨%s — 이 서버를 노드의 NTP 서버로 사용합니다" % (" (소스 %s)" % src if src else ""))
+        label = "상위 NTP " + (src or "동기화")
+    else:
+        warn("도달 가능한 NTP 서버를 찾지 못했습니다 — 현재 시간 정보를 기준으로 사용합니다")
+        print("  현재 시간: " + datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S %Z").strip() +
+              "  (UTC " + datetime.datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S") + ")")
+        v = ask("현장 NTP 서버 주소 (쉼표 구분, 비우면 이 서버의 현재 시간 사용)", "")
+        servers = [x.strip() for x in v.split(",") if x.strip() and valid_host(x.strip()) is None]
+        if not servers and not ASSUME_YES and not yes("위 현재 시간이 맞습니까?", True):
+            t = ask("현재 시간 입력 (YYYY-MM-DD HH:MM:SS, 이 서버 시간대 기준)", None,
+                    lambda x: None if re.match(r"^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d$", x) else "형식: 2026-12-01 09:30:00")
+            sh(["date", "-s", t], check=False, capture=True)
+            sh("hwclock -w 2>/dev/null || true", check=False)
+            ok("시간 설정: " + datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+        label = ("현장 NTP " + ", ".join(servers)) if servers else "이 서버의 현재 시간 (local stratum 10)"
+    lines = ["server %s iburst" % x for x in servers] + [
+        "# serve this clock to the cluster nodes even when no upstream NTP is reachable",
+        "local stratum 10", "allow all"]
+    text = open(conf).read()
+    block = CHRONY_BEGIN + "\n" + "\n".join(lines) + "\n" + CHRONY_END + "\n"
+    m = re.search(re.escape(CHRONY_BEGIN) + r".*?" + re.escape(CHRONY_END) + r"\n?", text, re.S)
+    bak = os.path.join(ctx.p.conf_repo, "chrony.conf.orig")
+    if not os.path.exists(bak):
+        shutil.copy(conf, bak)
+    open(conf, "w").write((text[:m.start()] + block + text[m.end():]) if m else text.rstrip("\n") + "\n" + block)
+    svc = "chrony" if conf.startswith("/etc/chrony/") else "chronyd"
+    if shutil.which("systemctl"):
+        sh(["systemctl", "enable", svc], check=False, capture=True)
+        sh(["systemctl", "restart", svc], check=False, capture=True)
+    ctx.state["ntp"] = {"configured": True, "mode_label": label, "servers": servers, "conf": conf}
+    ctx.save()
+    ok("Deploy Node NTP 서버: %s · UDP 123 · 기준 %s" % (ctx.bastion or "이 서버", label))
+
+
 def open_firewall(ctx):
     ports = [p for p in (ctx.ep.get("files_port"), ctx.ep.get("registry_port")) if p]
     if not ports:
@@ -1166,14 +1326,19 @@ def open_firewall(ctx):
         if yes("firewalld에 포트 %s/tcp를 개방할까요?" % ",".join(map(str, ports)), True):
             for p in ports:
                 sh(["firewall-cmd", "--permanent", "--add-port=%d/tcp" % p], capture=True, check=False)
+            if (ctx.state.get("ntp") or {}).get("configured"):
+                sh(["firewall-cmd", "--permanent", "--add-service=ntp"], capture=True, check=False)
             sh(["firewall-cmd", "--reload"], capture=True, check=False)
             ok("firewalld 포트 개방: " + ", ".join(map(str, ports)))
     elif "Status: active" in quiet_out(["ufw", "status"]):
         if yes("ufw에 포트 %s/tcp를 허용할까요?" % ",".join(map(str, ports)), True):
             for p in ports:
                 sh(["ufw", "allow", "%d/tcp" % p], capture=True, check=False)
+            if (ctx.state.get("ntp") or {}).get("configured"):
+                sh(["ufw", "allow", "123/udp"], capture=True, check=False)
     else:
-        warn("방화벽 장비가 있다면: 모든 노드 → %s TCP %s 허용 필요" % (ctx.bastion, ", ".join(map(str, ports))))
+        warn("방화벽 장비가 있다면: 모든 노드 → %s TCP %s%s 허용 필요" % (ctx.bastion, ", ".join(map(str, ports)),
+             " · UDP 123(NTP)" if (ctx.state.get("ntp") or {}).get("configured") else ""))
 
 
 def cmd_repo(ctx):
@@ -1182,7 +1347,11 @@ def cmd_repo(ctx):
     if BUNDLE["mode"] != "airgap":
         ok("Online 모드: 저장소·레지스트리 구성 생략")
         return
-    ask_bastion(ctx, force=True)
+    if ctx.state.get("inherited_from"):
+        ok("이 Deploy Node는 이전 번들(%s)로 구성되어 있습니다 — 기존 저장소·레지스트리·로컬 저장소 설정을 이어서 사용합니다"
+           % ctx.state["inherited_from"])
+    ask_bastion(ctx, force=not ctx.bastion or not (ctx.ep.get("repo_mode") or ctx.ep.get("registry_mode")))
+    ensure_hosts_entry(ctx)
     setup_local_repo(ctx)
     title("3-2. 컨테이너 런타임")
     detect_runtime(ctx)
@@ -1195,9 +1364,57 @@ def cmd_repo(ctx):
     for c in BUNDLE["clusters"][:1]:
         ensure_kubespray(ctx, c)
     install_kubectl(ctx)
+    setup_time_server(ctx)
     open_firewall(ctx)
     ctx.mark(None, "repo")
     ok("Deploy Node 구성 완료 · 저장소 %s · 레지스트리 %s" % (ctx.files_base(), ctx.registry_ref()))
+
+
+HOSTS_BEGIN, HOSTS_END = "# BEGIN PLAYCE KUBE (managed by playce_installer)", "# END PLAYCE KUBE"
+
+
+def deploy_node_names():
+    fq = socket.gethostname()
+    return [x for x in dict.fromkeys([fq, fq.split(".")[0]]) if x]
+
+
+HOSTS_FILE = os.environ.get("PLAYCE_HOSTS_FILE") or "/etc/hosts"
+
+
+def ensure_hosts_entry(ctx, path=None):
+    """/etc/hosts on the Deploy Node: its own hostname → Bastion IP (sudo/ssh/podman warn or fail when the
+    hostname does not resolve) plus every cluster node entered so far (ssh by name)."""
+    path = path or HOSTS_FILE
+    if not ctx.persist or (path == "/etc/hosts" and os.geteuid() != 0):
+        return
+    lines = []
+    ip = ctx.bastion if ctx.bastion and valid_ip(ctx.bastion) is None else (local_ips() or [None])[0]
+    if ip:
+        lines.append("%s %s" % (ip, " ".join(deploy_node_names())))
+    seen = set()
+    for st in ctx.state.get("clusters", {}).values():
+        for n in st.get("nodes", []):
+            if n.get("name") and n.get("ip") and n["name"] not in seen and n["name"] not in deploy_node_names():
+                seen.add(n["name"])
+                lines.append("%s %s" % (n["ip"], n["name"]))
+    try:
+        text = open(path).read()
+    except IOError:
+        text = ""
+    block = HOSTS_BEGIN + "\n" + "\n".join(lines) + "\n" + HOSTS_END + "\n"
+    m = re.search(re.escape(HOSTS_BEGIN) + r".*?" + re.escape(HOSTS_END) + r"\n?", text, re.S)
+    new = (text[:m.start()] + block + text[m.end():]) if m else (text.rstrip("\n") + "\n" + block if text else block)
+    if new == text:
+        return
+    try:
+        if not os.path.exists(path + ".playce.bak") and text:
+            shutil.copy(path, path + ".playce.bak")
+        with open(path, "w") as f:      # in place: /etc/hosts may be a bind mount
+            f.write(new)
+    except (IOError, OSError) as e:
+        warn("/etc/hosts 갱신 실패 (%s) — Deploy Node hostname(%s)을 직접 등록하세요" % (e, deploy_node_names()[0]))
+        return
+    ok("/etc/hosts: Deploy Node %s → %s%s" % (deploy_node_names()[0], ip or "?", (" · 노드 %d대" % len(seen)) if seen else ""))
 
 
 def local_ips():
@@ -1306,8 +1523,72 @@ def ask_node(ctx, name, st, idx, n, label):
     def v_ip(v):
         e = valid_ip(v)
         return e or ("이미 사용 중인 IP입니다 (이 번들의 다른 노드)" if v in ips else None)
-    n["name"] = ask(label + " 이름(hostname)", n.get("name") or None, v_name)
+    n["name"] = ask(label + " 이름(hostname)", n.get("name") or suggest_name(st, n, names), v_name)
     n["ip"] = ask(label + " IP (SSH 접속 주소)", n.get("ip") or None, v_ip)
+
+
+ROLE_PREFIX = {"control-plane": "cp", "worker": "wk", "infra": "infra", "network": "net"}
+
+
+def suggest_name(st, n, taken):
+    pre = ROLE_PREFIX.get((n.get("roles") or ["worker"])[0], "node")
+    for i in range(1, 1000):
+        cand = "%s-%02d" % (pre, i)
+        if cand not in taken:
+            return cand
+    return None
+
+
+def role_key(roles):
+    return ",".join(roles or [])
+
+
+def role_counts(nodes):
+    out = {}
+    for n in nodes:
+        out[role_key(n.get("roles"))] = out.get(role_key(n.get("roles")), 0) + 1
+    return out
+
+
+def set_role_counts(st, counts):
+    """Resize the node list per role (site may have more/fewer nodes than the design). Entered nodes are kept
+    first; new ones are blank and asked next."""
+    out = []
+    for key, want in counts.items():
+        have = [n for n in st["nodes"] if role_key(n.get("roles")) == key]
+        have.sort(key=lambda n: 0 if (n.get("name") and n.get("ip")) else 1)
+        out += have[:want]
+        out += [{"name": "", "ip": "", "roles": key.split(",")} for _ in range(max(0, want - len(have)))]
+    st["nodes"] = out
+
+
+def ask_counts(ctx, name, st):
+    c = cluster_def(name)
+    d = c.get("design_node_counts") or {}
+    cur = role_counts(st["nodes"])
+    print("  설계 노드 수: control-plane %s · worker %s%s%s" % (d.get("control_plane", "?"), d.get("workers", "?"),
+          (" · infra %s" % d["infra"]) if d.get("infra") else "", (" · network %s" % d["network"]) if d.get("network") else ""))
+    print("  현재 목록: " + (", ".join("%s %d대" % (k, v) for k, v in cur.items()) or "없음"))
+    keys = [role_key(r) for r in ROLE_CHOICES]
+    keys = [k for k in keys if k in cur] + [k for k in keys if k not in cur and k in ("control-plane", "worker")]
+    counts = {}
+    for k in keys:
+        v = ask("  %s 노드 수" % k, str(cur.get(k, 0)), lambda x: None if x.isdigit() and int(x) <= 500 else "0~500")
+        counts[k] = int(v)
+    if not any(int(v) for k, v in counts.items() if "control-plane" in k):
+        bad("control-plane 노드가 최소 1대 필요합니다 — 1대로 설정합니다")
+        counts["control-plane"] = 1
+    set_role_counts(st, counts)
+    ctx.save()
+
+
+def node_warnings(ctx, name):
+    st = ctx.state["clusters"][name]
+    cps = [n for n in st["nodes"] if "control-plane" in n["roles"]]
+    out = []
+    if cps and len(cps) % 2 == 0:
+        out.append("control-plane(etcd) %d대: etcd는 홀수(1·3·5) 권장 — 짝수면 장애 허용 수가 늘지 않습니다" % len(cps))
+    return out
 
 
 def node_errors(ctx, name):
@@ -1330,8 +1611,6 @@ def node_errors(ctx, name):
     cps = [n for n in st["nodes"] if "control-plane" in n["roles"]]
     if not cps:
         errs.append("control-plane 노드가 최소 1대 필요합니다")
-    elif len(cps) % 2 == 0:
-        errs.append("control-plane(etcd) %d대: 홀수여야 합니다" % len(cps))
     if not USER_RE.match(st.get("ssh_user") or ""):
         errs.append("SSH 사용자 미입력" if not st.get("ssh_user") else "SSH 사용자 형식 오류: " + st["ssh_user"])
     return errs
@@ -1350,16 +1629,27 @@ def design_diff(c, st):
 def fill_missing(ctx, name):
     st = ctx.state["clusters"][name]
     missing = [i for i, n in enumerate(st["nodes"]) if not n.get("name") or not n.get("ip")]
+    if missing and not ASSUME_YES:
+        print("\n  " + B + "노드 수량" + X + " — 현장 노드 수가 설계와 다르면 여기서 바꿀 수 있습니다 (나중에 a/d/n 으로도 변경 가능)")
+        if yes("역할별 노드 수를 변경할까요? (현재 %s)" % ", ".join("%s %d대" % kv for kv in role_counts(st["nodes"]).items()), False):
+            ask_counts(ctx, name, st)
+    missing = [i for i, n in enumerate(st["nodes"]) if not n.get("name") or not n.get("ip")]
+    fill_missing_nodes(ctx, name, st, missing)
+    if not st.get("ssh_user"):
+        print("\n  " + B + "SSH 계정 입력" + X + " — 모든 노드에 같은 사용자로 접속합니다 (root 또는 비밀번호 없는/있는 sudo 사용자)")
+        st["ssh_user"] = ask("SSH 사용자", None, lambda v: None if USER_RE.match(v) else "소문자로 시작하는 사용자 이름")
+        ctx.save()
+
+
+def fill_missing_nodes(ctx, name, st, missing=None):
+    if missing is None:
+        missing = [i for i, n in enumerate(st["nodes"]) if not n.get("name") or not n.get("ip")]
     if missing:
         print("\n  " + B + "노드 정보 입력" + X + " — 번들에 비어 있는 %d대의 이름·IP를 입력합니다" % len(missing))
         for i in missing:
             n = st["nodes"][i]
             ask_node(ctx, name, st, i, n, "  [%d/%d] %s" % (i + 1, len(st["nodes"]), role_label(n["roles"])))
             ctx.save()
-    if not st.get("ssh_user"):
-        print("\n  " + B + "SSH 계정 입력" + X + " — 모든 노드에 같은 사용자로 접속합니다 (root 또는 비밀번호 없는/있는 sudo 사용자)")
-        st["ssh_user"] = ask("SSH 사용자", None, lambda v: None if USER_RE.match(v) else "소문자로 시작하는 사용자 이름")
-        ctx.save()
 
 
 def ensure_key(st):
@@ -1401,10 +1691,12 @@ def review_settings(ctx, name):
         diff = design_diff(c, st)
         if diff:
             warn(diff)
+        for w in node_warnings(ctx, name):
+            warn(w)
         errs = node_errors(ctx, name)
         for e in errs:
             bad(e)
-        print("  [Enter] 진행   [번호] 노드 수정   a 노드 추가   d 노드 삭제   u SSH 사용자   k SSH 키" +
+        print("  [Enter] 진행   [번호] 노드 수정   a 노드 추가   d 노드 삭제   n 역할별 노드 수   u SSH 사용자   k SSH 키" +
               ("   b Bastion 주소" if BUNDLE["mode"] == "airgap" else ""))
         if ASSUME_YES and errs:
             raise Abort("입력되지 않았거나 잘못된 설정이 있습니다 (--yes로는 진행 불가): " + "; ".join(errs))
@@ -1429,6 +1721,9 @@ def review_settings(ctx, name):
             n = st["nodes"][int(i) - 1]
             if yes("%s(%s)를 목록에서 삭제할까요?" % (n.get("name") or "-", n.get("ip") or "-"), False):
                 st["nodes"].pop(int(i) - 1)
+        elif v == "n":
+            ask_counts(ctx, name, st)
+            fill_missing_nodes(ctx, name, st)
         elif v == "u":
             st["ssh_user"] = ask("SSH 사용자", st["ssh_user"] or None, lambda x: None if USER_RE.match(x) else "소문자로 시작하는 사용자 이름")
         elif v == "k":
@@ -1440,6 +1735,7 @@ def review_settings(ctx, name):
     if diff:
         ctx.state["clusters"][name]["site_changed_topology"] = diff
     ctx.save()
+    ensure_hosts_entry(ctx)
 
 
 def require_settings(ctx, name):
@@ -1766,8 +2062,8 @@ def cmd_prepare(ctx, name):
     opts["playce_disable_firewall"] = yes("firewalld/ufw를 비활성화할까요? (Kubernetes 포트 차단 방지)", True)
     opts["playce_selinux_permissive"] = yes("SELinux를 permissive로 설정할까요? (RHEL 계열)", True)
     opts["playce_pin_packages"] = yes("설치한 패키지 버전을 고정할까요? (업그레이드 방지: apt-mark hold / dnf versionlock)", True)
-    ntp = ask("NTP 서버 (쉼표 구분, 비우면 변경 안 함 · 예: Deploy Node %s)" % (ctx.bastion or ""), "")
-    opts["playce_ntp_servers"] = [x.strip() for x in ntp.split(",") if x.strip()]
+    opts["playce_ntp_servers"] = ask_node_ntp(ctx)
+    opts["playce_deploy_node"] = deploy_node_hostvars(ctx)
     vars_path = os.path.join(ctx.work, "vars", name, "prepare-vars.json")
     if not os.path.isdir(os.path.dirname(vars_path)):
         os.makedirs(os.path.dirname(vars_path))
@@ -1777,6 +2073,47 @@ def cmd_prepare(ctx, name):
            extra_mounts=[books + ":/playce:ro", os.path.dirname(vars_path) + ":/playce-vars:ro"])
     ctx.mark(name, "prepared")
     ok("노드 준비 완료")
+
+
+def deploy_node_hostvars(ctx):
+    ip = ctx.bastion if ctx.bastion and valid_ip(ctx.bastion) is None else ""
+    return {"ip": ip, "names": deploy_node_names()}
+
+
+def ask_node_ntp(ctx):
+    """Nodes sync time from the Deploy Node by default (it serves its own clock when no NTP server is reachable)."""
+    prev = ctx.state.get("node_ntp")
+    default = "-" if prev == [] else ",".join(prev) if prev else (ctx.bastion or "-")
+    v = ask("노드 NTP 서버 (쉼표 구분 · 기본 Deploy Node · '-' = 변경 안 함)", default)
+    servers = [] if v.strip() == "-" else [x.strip() for x in v.split(",") if x.strip()]
+    ctx.state["node_ntp"] = servers
+    ctx.save()
+    return servers
+
+
+def cmd_ntp(ctx, name, servers=None):
+    """(Re)apply node NTP → Deploy Node and show each node's sources."""
+    require_settings(ctx, name)
+    title("[%s] 노드 NTP → Deploy Node" % name)
+    if servers is None:
+        servers = ctx.state.get("node_ntp")
+        if servers is None:
+            servers = ask_node_ntp(ctx)
+    if not servers:
+        ok("노드 NTP 설정 변경 안 함")
+        return
+    vars_path = os.path.join(ctx.work, "vars", name, "ntp-vars.json")
+    if not os.path.isdir(os.path.dirname(vars_path)):
+        os.makedirs(os.path.dirname(vars_path))
+    json.dump({"playce_ntp_servers": servers}, open(vars_path, "w"), indent=2)
+    books = ctx.p.playbooks if os.path.exists(os.path.join(ctx.p.playbooks, "ntp.yml")) else bpath("installer/playbooks")
+    try:
+        runner(ctx, name, ["/playce/ntp.yml", "-e", "@/playce-vars/ntp-vars.json"], "ntp",
+               extra_mounts=[books + ":/playce:ro", os.path.dirname(vars_path) + ":/playce-vars:ro"])
+        ctx.mark(name, "ntp", ",".join(servers))
+        ok("모든 노드 NTP → %s" % ", ".join(servers))
+    except RuntimeError as e:
+        warn("노드 NTP 설정 실패 (클러스터 설치는 완료됨): %s — 'install.sh ntp %s' 로 다시 실행" % (e, name))
 
 
 # --------------------------------------------------------------------------- 3d. deploy
@@ -1794,6 +2131,7 @@ def cmd_deploy(ctx, name):
     runner(ctx, name, ["cluster.yml"], "deploy")
     ctx.mark(name, "deployed", datetime.datetime.now().isoformat())
     ok("설치 완료 (%d분)" % ((time.time() - t0) // 60))
+    cmd_ntp(ctx, name)
     cmd_kubeconfig(ctx, name)
 
 
@@ -1930,7 +2268,7 @@ def main():
     global ASSUME_YES
     ap = argparse.ArgumentParser(description="Playce Kube air-gap installer (run on the Deploy Node as root)")
     ap.add_argument("command", nargs="?", default="wizard",
-                    choices=["wizard", "verify", "env", "repo", "check", "prepare", "deploy", "kubeconfig", "status",
+                    choices=["wizard", "verify", "env", "repo", "check", "prepare", "deploy", "ntp", "kubeconfig", "status",
                              "contexts", "reset"])
     ap.add_argument("cluster", nargs="?", help="cluster name (or 'all')")
     ap.add_argument("--base", default=os.environ.get("PLAYCE_BASE") or DEFAULT_BASE,
@@ -1958,7 +2296,7 @@ def main():
             cmd_env(ctx)
         elif a.command == "repo":
             cmd_repo(ctx)
-        elif a.command in ("check", "prepare", "deploy", "kubeconfig", "reset"):
+        elif a.command in ("check", "prepare", "deploy", "ntp", "kubeconfig", "reset"):
             for name in choose_clusters(ctx, a.cluster):
                 if a.command == "check":
                     review_settings(ctx, name)
