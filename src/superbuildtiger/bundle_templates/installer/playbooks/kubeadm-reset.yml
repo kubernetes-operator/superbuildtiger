@@ -1,0 +1,56 @@
+---
+# Playce Kube — remove a kubeadm cluster from every node (install.sh uninstall cluster <name>), so it can be
+# installed again. Node OS, data disks and the Playce node preparation stay (see unprepare.yml to undo those).
+- name: Playce Kube kubeadm — uninstall
+  hosts: k8s_cluster
+  become: true
+  gather_facts: false
+  any_errors_fatal: false
+  tasks:
+    - name: kubeadm reset
+      ansible.builtin.shell: |
+        if [ -x /usr/local/bin/kubeadm ]; then
+          /usr/local/bin/kubeadm reset -f --cri-socket unix:///run/containerd/containerd.sock || true
+        fi
+      changed_when: true
+
+    - name: Stop services
+      ansible.builtin.systemd: {name: "{{ item }}", state: stopped, enabled: false}
+      loop: [kubelet, containerd]
+      failed_when: false
+
+    - name: Network interfaces left by the CNI
+      ansible.builtin.shell: |
+        for i in cilium_host cilium_net cilium_vxlan cni0 flannel.1 vxlan.calico tunl0; do ip link delete $i 2>/dev/null || true; done
+        for t in filter nat mangle raw; do
+          iptables-save -t $t 2>/dev/null | grep -qE 'KUBE|CILIUM|cali-' && \
+            iptables-save -t $t | grep -vE 'KUBE|CILIUM|cali-' | iptables-restore -T $t 2>/dev/null || true
+        done
+        ipvsadm --clear 2>/dev/null || true
+      changed_when: true
+
+    - name: Unmount pod volumes / Cilium mounts left behind
+      ansible.builtin.shell: |
+        findmnt -rn -o TARGET | grep -E '^(/var/lib/kubelet|/run/cilium|/var/run/cilium|/run/netns|/var/run/netns|/run/containerd)' \
+          | sort -r | while read -r m; do umount -l "$m" 2>/dev/null || true; done
+        true
+      changed_when: true
+
+    - name: Remove Kubernetes / runtime files (a directory that is itself a mount point is emptied, not removed)
+      ansible.builtin.shell: |
+        for d in /etc/kubernetes /var/lib/kubelet /var/lib/etcd /etc/cni/net.d /var/lib/cni /var/run/cilium /run/cilium \
+                 /var/lib/containerd /etc/containerd /etc/systemd/system/kubelet.service.d /var/lib/playce-dl /root/.kube; do
+          [ -e "$d" ] || continue
+          if mountpoint -q "$d"; then find "$d" -mindepth 1 -xdev -delete 2>/dev/null || true
+          else rm -rf "$d" 2>/dev/null || { find "$d" -mindepth 1 -xdev -delete 2>/dev/null; rmdir "$d" 2>/dev/null; true; }; fi
+        done
+        rm -f /etc/crictl.yaml /etc/default/kubelet /etc/systemd/system/kubelet.service /etc/systemd/system/containerd.service \
+              /usr/local/bin/kubeadm /usr/local/bin/kubelet /usr/local/bin/kubectl /usr/local/bin/helm /usr/local/bin/crictl \
+              /usr/local/bin/containerd /usr/local/bin/containerd-shim-runc-v2 /usr/local/bin/containerd-stress /usr/local/bin/ctr \
+              /usr/local/sbin/runc
+        sed -i '/^bpffs \/sys\/fs\/bpf /d' /etc/fstab
+      args: {executable: /bin/bash}
+      changed_when: true
+
+    - name: systemd reload
+      ansible.builtin.systemd: {daemon_reload: true}

@@ -41,8 +41,12 @@ NGINX_IMAGE = "docker.io/library/nginx:1.27-alpine"
 OS_TARGETS = {
     "ubuntu-22.04": ("docker.io/library/ubuntu:22.04", "deb", "Debian"),
     "ubuntu-24.04": ("docker.io/library/ubuntu:24.04", "deb", "Debian"),
+    "ubuntu-26.04": ("docker.io/library/ubuntu:26.04", "deb", "Debian"),
+    "debian-12": ("docker.io/library/debian:12", "deb", "Debian"),
+    "debian-13": ("docker.io/library/debian:13", "deb", "Debian"),
     "el8": ("docker.io/rockylinux/rockylinux:8", "rpm", "RedHat"),
     "el9": ("docker.io/rockylinux/rockylinux:9", "rpm", "RedHat"),
+    "el10": ("docker.io/rockylinux/rockylinux:10", "rpm", "RedHat"),
 }
 # Packages Playce adds on top of Kubespray's system_packages (tuning, storage clients, Bastion bootstrap).
 PLAYCE_PACKAGES = {
@@ -60,10 +64,14 @@ PLAYCE_PACKAGES = {
 
 def os_key_for(os_name: str | None, os_release: str | None) -> str | None:
     n = (os_name or "").lower()
-    major = re.match(r"^(\d+)", os_release or "")
-    if "ubuntu" in n and os_release in ("22.04", "24.04"):
-        return f"ubuntu-{os_release}"
-    if any(x in n for x in ("rocky", "rhel", "red hat", "alma", "oracle", "centos")) and major and major.group(1) in ("8", "9"):
+    rel = (os_release or "").strip().lower()
+    rel = {"bookworm": "12", "trixie": "13"}.get(rel, rel)
+    major = re.match(r"^(\d+)", rel)
+    if "ubuntu" in n and rel in ("22.04", "24.04", "26.04"):
+        return f"ubuntu-{rel}"
+    if "debian" in n and major and major.group(1) in ("12", "13"):
+        return f"debian-{major.group(1)}"
+    if any(x in n for x in ("rocky", "rhel", "red hat", "alma", "oracle", "centos")) and major and major.group(1) in ("8", "9", "10"):
         return f"el{major.group(1)}"
     return None
 
@@ -89,6 +97,12 @@ def kubespray_chart_versions(source_tar: Path) -> dict[str, str]:
                 v = re.search(r'^cilium_version:\s*"?v?([0-9][0-9A-Za-z.+-]*)"?\s*$', text, re.M)
                 return {"cilium": v.group(1)} if v else {}
     return {}
+
+
+def _supported_os(source_tar: Path) -> list[dict]:
+    from .osinfo import parse_supported_os, readme_from_source
+    text = readme_from_source(source_tar)
+    return parse_supported_os(text) if text else []
 
 
 CHART_URLS = {"cilium": "https://helm.cilium.io/cilium-{version}.tgz"}
@@ -320,6 +334,7 @@ class Builder:
                 "files": [{"path": p, "kind": k, "size": (dest / p).stat().st_size, "sha256": sha256_file(dest / p)} for p, k in kinds],
                 "images": images, "offline_files": files, "image_digests": digests, "charts": charts,
                 "kubespray_packages": kubespray_packages(src),
+                "supported_os": _supported_os(src),
             }
             (dest / "asset-manifest.json").write_text(json.dumps(manifest, indent=2))
             (dest / ".verified.json").unlink(missing_ok=True)

@@ -1,0 +1,52 @@
+---
+# Playce Kube — undo node preparation (install.sh uninstall cluster, when chosen): OS repository back to the
+# original files kept in /etc/playce-backup, package pins released, /etc/hosts and chrony entries removed,
+# Playce tuning files removed. Vars: playce_packages (the list prepare.yml pinned).
+- name: Playce Kube — restore node preparation
+  hosts: k8s_cluster
+  become: true
+  gather_facts: true
+  any_errors_fatal: false
+  vars:
+    playce_backup_dir: /etc/playce-backup
+    playce_chrony_conf: "{{ '/etc/chrony/chrony.conf' if ansible_os_family == 'Debian' else '/etc/chrony.conf' }}"
+    playce_chrony_svc: "{{ 'chrony' if ansible_os_family == 'Debian' else 'chronyd' }}"
+  tasks:
+    - name: /etc/hosts — remove Playce block
+      ansible.builtin.blockinfile: {path: /etc/hosts, marker: "# {mark} PLAYCE KUBE NODES", state: absent}
+
+    - name: chrony — original configuration back
+      ansible.builtin.shell: |
+        if [ -f {{ playce_backup_dir }}/chrony.conf.orig ]; then cp {{ playce_backup_dir }}/chrony.conf.orig {{ playce_chrony_conf }}; fi
+        systemctl restart {{ playce_chrony_svc }} 2>/dev/null || true
+      changed_when: true
+
+    - name: Debian | release pins, restore apt sources
+      ansible.builtin.shell: |
+        {% if playce_packages | length %}apt-mark unhold {{ playce_packages | join(' ') }} >/dev/null 2>&1 || true{% endif %}
+        rm -f /etc/apt/sources.list.d/playce.list
+        last=$(ls -d {{ playce_backup_dir }}/apt-* 2>/dev/null | sort | tail -1)
+        if [ -n "$last" ]; then
+          [ -f "$last/sources.list" ] && cp "$last/sources.list" /etc/apt/sources.list
+          for f in "$last"/*; do b=$(basename "$f"); [ "$b" = sources.list ] || cp "$f" /etc/apt/sources.list.d/; done
+        fi
+      args: {executable: /bin/bash}
+      when: ansible_os_family == 'Debian'
+      changed_when: true
+
+    - name: RedHat | release pins, restore yum repos
+      ansible.builtin.shell: |
+        {% if playce_packages | length %}dnf versionlock delete {{ playce_packages | join(' ') }} >/dev/null 2>&1 || true{% endif %}
+        [ -f {{ playce_backup_dir }}/dnf.conf.orig ] && cp {{ playce_backup_dir }}/dnf.conf.orig /etc/dnf/dnf.conf
+        rm -f /etc/yum.repos.d/playce.repo
+        last=$(ls -d {{ playce_backup_dir }}/yum-* 2>/dev/null | sort | tail -1)
+        [ -n "$last" ] && cp "$last"/*.repo /etc/yum.repos.d/ 2>/dev/null
+        true
+      args: {executable: /bin/bash}
+      when: ansible_os_family == 'RedHat'
+      changed_when: true
+
+    - name: Playce tuning files
+      ansible.builtin.file: {path: "{{ item }}", state: absent}
+      loop: [/etc/sysctl.d/90-playce-k8s.conf, /etc/modules-load.d/playce-k8s.conf, /etc/security/limits.d/90-playce-k8s.conf,
+             /opt/playce/charts]

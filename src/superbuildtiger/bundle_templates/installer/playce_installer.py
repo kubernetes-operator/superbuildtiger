@@ -22,7 +22,9 @@ Flow (interactive wizard, `sudo ./install.sh`):
   4. 클러스터별           settings (site inputs) → access tests → node preparation → Kubespray cluster.yml → kubeconfig
 
 Every step can also be run alone:
-  sudo ./install.sh <verify|env|repo|check|prepare|deploy|kubeconfig|status|contexts|reset> [cluster]
+  sudo ./install.sh <verify|env|repo|check|prepare|deploy|ntp|kubeconfig|validate|config|apply|status|contexts> [cluster]
+  sudo ./install.sh uninstall cluster <cluster|all>     # remove a cluster from its nodes (re-install)
+  sudo ./install.sh uninstall deploy                    # remove the Deploy Node setup (re-install)
 """
 from __future__ import print_function
 
@@ -49,6 +51,7 @@ ASSUME_YES = False
 NAME_RE = re.compile(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
 USER_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
 ROLE_CHOICES = [["control-plane"], ["worker"], ["control-plane", "worker"], ["infra"], ["network"]]
+ROLE_LABELS = {"control-plane,worker": "control-plane,worker (CP+Worker 통합 · 1대 구성 등)"}
 TOK = BUNDLE.get("tokens") or {"registry": "PLAYCE_REGISTRY", "registry_hostport": "PLAYCE_REGISTRY_HOSTPORT",
                                "registry_url": "PLAYCE_REGISTRY_URL", "files_url": "PLAYCE_FILES_URL"}
 DEFAULT_BASE = BUNDLE.get("base_dir") or "/playcecloud"
@@ -99,6 +102,8 @@ def ask(prompt, default=None, validate=None):
             raise Abort("입력이 종료되었습니다")
         if not v and default is not None:
             v = str(default)
+        if (len(v) == 1 and v.isalpha()) or v.lower() in ("all", "yes", "no", "http", "https"):
+            v = v.lower()      # menu letters / y·n / all: case-insensitive (Q = q, Y = y)
         if validate:
             err = validate(v)
             if err:
@@ -139,7 +144,7 @@ def confirm_word(word, message):
     if ASSUME_YES:
         return
     v = input("  계속하려면 '" + word + "' 를 입력하세요: ").strip()
-    if v != word:
+    if v.lower() != word.lower():
         raise Abort("취소되었습니다")
 
 
@@ -225,6 +230,7 @@ class Ctx(object):
         self.state = {} if fresh else json.load(open(self.state_path))
         if fresh:
             self.inherit_previous()
+            self.state["previous_clusters"] = self.previous_clusters()
         self.state.setdefault("bundle_id", BUNDLE["bundle_id"])
         self.state.setdefault("bastion_host", BUNDLE["bastion"]["host"] or "")
         self.state.setdefault("endpoints", {})
@@ -258,6 +264,27 @@ class Ctx(object):
                     self.state[k] = prev[k]
             self.state["inherited_from"] = prev.get("bundle_id")
             return
+
+    def previous_clusters(self):
+        """Clusters of the same name configured/installed by earlier bundles on this Deploy Node (newest wins)."""
+        out = {}
+        if not os.path.isdir(self.p.state_dir):
+            return out
+        names = set(c["name"] for c in BUNDLE["clusters"])
+        cands = [os.path.join(self.p.state_dir, f) for f in os.listdir(self.p.state_dir)
+                 if f.endswith(".json") and f != os.path.basename(self.state_path)]
+        for path in sorted(cands, key=os.path.getmtime):
+            try:
+                prev = json.load(open(path))
+            except (IOError, ValueError):
+                continue
+            for cn, cs in (prev.get("clusters") or {}).items():
+                nodes = cs.get("nodes") or []
+                if cn in names and nodes and all(n.get("name") and n.get("ip") for n in nodes):
+                    out[cn] = {"bundle_id": prev.get("bundle_id"), "nodes": nodes, "ssh_user": cs.get("ssh_user") or "",
+                               "ssh_key": cs.get("ssh_key") or "", "steps": cs.get("steps") or {},
+                               "deployed_nodes": cs.get("deployed_nodes"), "engine": cs.get("engine")}
+        return out
 
     def save(self):
         if not self.persist:
@@ -1501,7 +1528,7 @@ def role_label(roles):
 
 def pick_roles(default=None):
     for i, r in enumerate(ROLE_CHOICES, 1):
-        print("    %d) %s" % (i, role_label(r)))
+        print("    %d) %s" % (i, ROLE_LABELS.get(role_label(r), role_label(r))))
     d = str(ROLE_CHOICES.index(default) + 1) if default in ROLE_CHOICES else "2"
     v = ask("역할 번호", d, lambda x: None if x.isdigit() and 1 <= int(x) <= len(ROLE_CHOICES) else "1~%d" % len(ROLE_CHOICES))
     return list(ROLE_CHOICES[int(v) - 1])
@@ -1516,15 +1543,19 @@ def ask_node(ctx, name, st, idx, n, label):
     ips = set(x["ip"] for i, x in enumerate(st["nodes"]) if i != idx and x.get("ip")) | other_cluster_ips(ctx, name)
 
     def v_name(v):
+        if not v:
+            return None          # Enter = 비워 두기 (나중에 [번호]로 입력)
         if not NAME_RE.match(v):
             return "소문자·숫자·하이픈만 (예: cp-01)"
         return "이미 사용 중인 이름입니다" if v in names else None
 
     def v_ip(v):
+        if not v:
+            return None          # Enter = 그대로 두기 / 건너뛰기 (나중에 입력)
         e = valid_ip(v)
         return e or ("이미 사용 중인 IP입니다 (이 번들의 다른 노드)" if v in ips else None)
-    n["name"] = ask(label + " 이름(hostname)", n.get("name") or suggest_name(st, n, names), v_name)
-    n["ip"] = ask(label + " IP (SSH 접속 주소)", n.get("ip") or None, v_ip)
+    n["name"] = ask(label + " 이름(hostname)", n.get("name") or suggest_name(st, n, names) or "", v_name)
+    n["ip"] = ask(label + " IP (SSH 접속 주소 · Enter=" + ("유지" if n.get("ip") else "건너뛰기") + ")", n.get("ip") or "", v_ip)
 
 
 ROLE_PREFIX = {"control-plane": "cp", "worker": "wk", "infra": "infra", "network": "net"}
@@ -1580,6 +1611,22 @@ def ask_counts(ctx, name, st):
         counts["control-plane"] = 1
     set_role_counts(st, counts)
     ctx.save()
+
+
+def topology_notes(st):
+    """Guidance for converged (control-plane + worker on one machine) and single control-plane layouts."""
+    nodes = st["nodes"]
+    cps = [n for n in nodes if "control-plane" in n["roles"]]
+    workers = [n for n in nodes if set(n["roles"]) & {"worker", "infra", "network"} and "control-plane" not in n["roles"]]
+    conv = [n for n in cps if "worker" in n["roles"]] or (cps if not workers else [])
+    out = []
+    if conv:
+        out.append("Control Plane + Worker 통합 구성 (%s): 업무 Pod가 Control Plane 노드에서 함께 실행됩니다 — "
+                   "control-plane taint를 두지 않으며, CPU·메모리는 Control Plane 구성 요소와 공유합니다"
+                   % ", ".join(n.get("name") or "-" for n in conv))
+    if len(cps) == 1:
+        out.append("Control Plane 1대 (비HA): 이 노드 장애 시 Kubernetes API와 업무가 함께 중단됩니다 — 운영 환경은 Control Plane 3대 권장")
+    return out
 
 
 def node_warnings(ctx, name):
@@ -1646,6 +1693,7 @@ def fill_missing_nodes(ctx, name, st, missing=None):
         missing = [i for i, n in enumerate(st["nodes"]) if not n.get("name") or not n.get("ip")]
     if missing:
         print("\n  " + B + "노드 정보 입력" + X + " — 번들에 비어 있는 %d대의 이름·IP를 입력합니다" % len(missing))
+        print("  (모르는 값은 Enter로 건너뛰고, 설정 확인 화면에서 [번호]로 나중에 입력할 수 있습니다)")
         for i in missing:
             n = st["nodes"][i]
             ask_node(ctx, name, st, i, n, "  [%d/%d] %s" % (i + 1, len(st["nodes"]), role_label(n["roles"])))
@@ -1679,6 +1727,7 @@ def review_settings(ctx, name):
         print("  외부 API 주소: " + c["api_endpoint"])
     if BUNDLE["mode"] == "airgap":
         print("  Bastion: " + (ctx.bastion or "(미입력)"))
+    take_previous(ctx, name)
     fill_missing(ctx, name)
     ensure_key(st)
     ctx.save()
@@ -1693,6 +1742,8 @@ def review_settings(ctx, name):
             warn(diff)
         for w in node_warnings(ctx, name):
             warn(w)
+        for t in topology_notes(st):
+            print("  " + C + "ℹ " + t + X)
         errs = node_errors(ctx, name)
         for e in errs:
             bad(e)
@@ -1736,6 +1787,30 @@ def review_settings(ctx, name):
         ctx.state["clusters"][name]["site_changed_topology"] = diff
     ctx.save()
     ensure_hosts_entry(ctx)
+
+
+def take_previous(ctx, name):
+    """A cluster with this name was already set up from an earlier bundle: offer its nodes/SSH values (once)."""
+    st = ctx.state["clusters"][name]
+    prev = (ctx.state.get("previous_clusters") or {}).get(name)
+    if not prev or st.get("previous_checked"):
+        return
+    st["previous_checked"] = True
+    done = "설치됨" if prev["steps"].get("deployed") else "설정만 됨"
+    print("\n  " + B + "기존 클러스터 발견" + X + " — 이 Deploy Node에 [%s] (%s, 번들 %s)가 있습니다" % (name, done, prev["bundle_id"]))
+    table([[n["name"], n["ip"], role_label(n.get("roles"))] for n in prev["nodes"]], ["노드", "IP", "역할"])
+    if yes("기존 노드·SSH 정보를 그대로 가져올까요? (아니오 = 새 번들의 값 사용)", True):
+        st["nodes"] = [dict(n) for n in prev["nodes"]]
+        st["ssh_user"] = prev["ssh_user"] or st.get("ssh_user") or ""
+        if prev.get("ssh_key"):
+            st["ssh_key"] = prev["ssh_key"]
+        for k in ("deployed", "kubeconfig", "prepared", "checked"):
+            if prev["steps"].get(k):
+                st["steps"][k] = prev["steps"][k]
+        st["deployed_nodes"] = prev.get("deployed_nodes") or ([n["name"] for n in prev["nodes"]] if prev["steps"].get("deployed") else [])
+        st["existing_from"] = prev["bundle_id"]
+        ok("기존 정보를 가져왔습니다 — 노드를 추가·변경하면 '설정 파일 확인·변경 반영'에서 적용합니다")
+    ctx.save()
 
 
 def require_settings(ctx, name):
@@ -1923,14 +1998,22 @@ def render_inventory(ctx, name):
     """/playcecloud/kubespray/inventory/<name>: bundle group_vars with site endpoints + hosts.yaml from site values."""
     st = ctx.state["clusters"][name]
     inv = ctx.inv_dir(name)
-    src = bpath(os.path.join("clusters", name, "inventory"))
-    for root, _, files in os.walk(os.path.join(src, "group_vars")):
-        for f in files:
-            text = substitute_tokens(ctx, open(os.path.join(root, f)).read())
-            dst = os.path.join(inv, os.path.relpath(root, src), f)
-            if not os.path.isdir(os.path.dirname(dst)):
-                os.makedirs(os.path.dirname(dst))
-            open(dst, "w").write(text)
+    new = bundle_group_vars(ctx, name)
+    differ = [rel for rel, text in sorted(new.items())
+              if os.path.exists(os.path.join(inv, rel)) and open(os.path.join(inv, rel)).read() != text]
+    choice = st.get("inventory_choice")
+    if differ and choice not in ("bundle", "keep"):
+        choice = inventory_conflict(ctx, name, inv, new, differ)
+    stamp = datetime.datetime.now().strftime("%Y%m%d%H%M%S")
+    for rel, text in sorted(new.items()):
+        dst = os.path.join(inv, rel)
+        if os.path.exists(dst) and (choice == "keep" or open(dst).read() == text):
+            continue
+        if not os.path.isdir(os.path.dirname(dst)):
+            os.makedirs(os.path.dirname(dst))
+        if os.path.exists(dst):
+            shutil.copy(dst, dst + ".bak-" + stamp)
+        open(dst, "w").write(text)
     hosts, cp, wk = {}, [], []
     for n in st["nodes"]:
         h = {"ansible_host": n["ip"], "ip": n["ip"], "access_ip": n["ip"]}
@@ -1954,6 +2037,63 @@ def render_inventory(ctx, name):
         f.write("# Rendered by playce_installer on %s (JSON is valid YAML)\n" % datetime.datetime.now().isoformat())
         json.dump(doc, f, indent=2)
     return inv
+
+
+def bundle_group_vars(ctx, name):
+    """group_vars of this bundle for the cluster, with the site's registry/repository endpoints filled in."""
+    src = bpath(os.path.join("clusters", name, "inventory"))
+    out = {}
+    for root, _, files in os.walk(os.path.join(src, "group_vars")):
+        for f in files:
+            out[os.path.relpath(os.path.join(root, f), src)] = substitute_tokens(ctx, open(os.path.join(root, f)).read())
+    return out
+
+
+def show_diff(old_path, new_text, label):
+    import difflib
+    old = open(old_path).read().splitlines(True) if os.path.exists(old_path) else []
+    lines = list(difflib.unified_diff(old, new_text.splitlines(True), "현재 " + label, "새 번들 " + label))
+    for l in lines or ["  (차이 없음)\n"]:
+        col = G if l.startswith("+") and not l.startswith("+++") else R if l.startswith("-") and not l.startswith("---") else ""
+        sys.stdout.write("    " + col + l.rstrip("\n") + (X if col else "") + "\n")
+
+
+def edit_file(path):
+    editor = os.environ.get("EDITOR") or shutil.which("vi") or shutil.which("vim") or shutil.which("nano")
+    if not editor:
+        warn("편집기가 없습니다 (EDITOR 지정) — 파일을 직접 수정하세요: " + path)
+        return
+    subprocess.call([editor, path])
+
+
+def inventory_conflict(ctx, name, inv, new, differ):
+    """The cluster already has (possibly site-edited) settings that differ from this bundle: overwrite, keep or review."""
+    st = ctx.state["clusters"][name]
+    title("[%s] 기존 클러스터 설정 파일과 새 번들 설정이 다릅니다" % name)
+    print("  위치: " + inv)
+    for rel in differ:
+        print("    - " + rel)
+    while True:
+        print("  1) 새 번들 설정으로 덮어쓰기 (기존 파일은 .bak-<시각> 으로 보관)")
+        print("  2) 기존 설정 유지 (현장에서 수정한 값 보존 · 새 번들에만 있는 파일은 추가)")
+        print("  v) 차이 보기   e) 기존 파일 편집")
+        v = ask("선택", "1")
+        if v == "1":
+            st["inventory_choice"] = "bundle"
+            break
+        if v == "2":
+            st["inventory_choice"] = "keep"
+            break
+        if v == "v":
+            for rel in differ:
+                show_diff(os.path.join(inv, rel), new[rel], rel)
+        elif v == "e":
+            for i, rel in enumerate(differ, 1):
+                print("    %d) %s" % (i, rel))
+            i = ask("편집할 파일 번호", "1", lambda x: None if x.isdigit() and 1 <= int(x) <= len(differ) else "번호 확인")
+            edit_file(os.path.join(inv, differ[int(i) - 1]))
+    ctx.save()
+    return st["inventory_choice"]
 
 
 def runner(ctx, name, playbook_args, log_name, extra_mounts=()):
@@ -2117,22 +2257,87 @@ def cmd_ntp(ctx, name, servers=None):
 
 
 # --------------------------------------------------------------------------- 3d. deploy
+def engine_of(c):
+    return c.get("engine") or "kubespray"
+
+
+def engine_label(c):
+    return "kubeadm (자산 Kubespray %s)" % c["engine_release"] if engine_of(c) == "kubeadm" else "Kubespray " + c["engine_release"]
+
+
+def playbooks_dir(ctx, book):
+    return ctx.p.playbooks if os.path.exists(os.path.join(ctx.p.playbooks, book)) else bpath("installer/playbooks")
+
+
+def run_playce_book(ctx, name, book, vars_obj, log_name, extra=()):
+    """Run one of our playbooks (/playce/<book>) in the runner image with a vars file."""
+    vars_path = os.path.join(ctx.work, "vars", name, log_name + "-vars.json")
+    if not os.path.isdir(os.path.dirname(vars_path)):
+        os.makedirs(os.path.dirname(vars_path))
+    json.dump(vars_obj, open(vars_path, "w"), indent=2)
+    runner(ctx, name, ["/playce/" + book, "-e", "@/playce-vars/" + os.path.basename(vars_path)] + list(extra), log_name,
+           extra_mounts=[playbooks_dir(ctx, book) + ":/playce:ro", os.path.dirname(vars_path) + ":/playce-vars:ro"])
+
+
+def kubeadm_vars(ctx, name):
+    c = cluster_def(name)
+    k = c.get("kubeadm") or {}
+    airgap = BUNDLE["mode"] == "airgap"
+    files = ctx.files_base() + "/kubernetes/"
+    st = ctx.state["clusters"][name]
+    cps = [n for n in st["nodes"] if "control-plane" in n["roles"]]
+    ep = (c.get("api_endpoint") or "").strip()
+    host, port = (ep.rsplit(":", 1) if re.search(r":\d+$", ep) else (ep, "6443"))
+    if not host:
+        host = cps[0]["ip"] if cps else ""
+    minor = int((c.get("kube_version") or "1.31").split(".")[1])
+    return {
+        "playce_cluster_name": name, "playce_kube_version": c.get("kube_version"), "playce_arch": c.get("arch") or "amd64",
+        "playce_bin": dict((b, (files + v["path"]) if airgap else v["url"]) for b, v in (k.get("binaries") or {}).items()),
+        "playce_containerd_major": int(k.get("containerd_major") or 2),
+        "playce_registry_url": ctx.registry_url() if airgap else "", "playce_registry_hostport": ctx.registry_hostport() if airgap else "",
+        "playce_registry_project": (ctx.ep.get("registry_project") or "").strip("/") if airgap else "",
+        "playce_mirrors": k.get("mirrors") or ["docker.io", "registry.k8s.io", "quay.io", "ghcr.io"],
+        "playce_images": k.get("images") or {}, "playce_cilium": k.get("cilium") or {},
+        "playce_pod_cidr": c.get("pod_cidr") or "10.233.64.0/18", "playce_service_cidr": c.get("service_cidr") or "10.233.0.0/18",
+        "playce_cp_host": host, "playce_cp_port": int(port or 6443),
+        "playce_kubeadm_api": "v1beta4" if minor >= 31 else "v1beta3",
+        "playce_preflight_ignore": os.environ.get("PLAYCE_KUBEADM_IGNORE_PREFLIGHT", ""),
+        "playce_fail_swap_on": os.environ.get("PLAYCE_KUBELET_FAIL_SWAP_ON", "true") != "false",
+        "playce_artifacts": "/kubespray/inventory/%s/artifacts" % name,
+    }
+
+
 def cmd_deploy(ctx, name):
     c, st = cluster_def(name), ctx.state["clusters"][name]
     require_settings(ctx, name)
-    title("3d. [%s] Kubernetes 클러스터 설치 (Kubespray %s)" % (name, c["engine_release"]))
+    title("3d. [%s] Kubernetes 클러스터 설치 (%s)" % (name, engine_label(c)))
     if not st["steps"].get("checked"):
         warn("사전 테스트를 먼저 실행하는 것을 권장합니다")
     if not st["steps"].get("prepared"):
         warn("노드 준비 단계가 완료되지 않았습니다")
     table([[n["name"], n["ip"], ",".join(n["roles"])] for n in st["nodes"]], ["노드", "IP", "역할"])
+    for t in topology_notes(st):
+        print("  " + C + "ℹ " + t + X)
     confirm_word(name, "위 노드에 Kubernetes를 설치합니다 (컨테이너 런타임·kubelet·etcd 설치, 커널/네트워크 설정 변경).")
     t0 = time.time()
-    runner(ctx, name, ["cluster.yml"], "deploy")
+    if engine_of(c) == "kubeadm":
+        if not os.path.isdir(os.path.join(ctx.inv_dir(name), "artifacts")):
+            os.makedirs(os.path.join(ctx.inv_dir(name), "artifacts"))
+        run_playce_book(ctx, name, "kubeadm.yml", kubeadm_vars(ctx, name), "deploy")
+    else:
+        runner(ctx, name, ["cluster.yml"], "deploy")
+    st["deployed_nodes"] = [n["name"] for n in st["nodes"]]
+    st["engine"] = engine_of(c)
     ctx.mark(name, "deployed", datetime.datetime.now().isoformat())
     ok("설치 완료 (%d분)" % ((time.time() - t0) // 60))
     cmd_ntp(ctx, name)
     cmd_kubeconfig(ctx, name)
+    if yes("설치 확인·성능 시험을 실행할까요? (결과는 Deploy Node 저장소 웹에 일시별로 보관)", True):
+        try:
+            cmd_validate(ctx, name)
+        except (RuntimeError, OSError, subprocess.SubprocessError) as e:
+            warn("설치 확인 실패 (설치는 완료됨): %s — 'install.sh validate %s' 로 다시 실행" % (e, name))
 
 
 # --------------------------------------------------------------------------- 3e. kubeconfig
@@ -2226,42 +2431,498 @@ def cmd_status(ctx):
         pass
 
 
-def cmd_reset(ctx, name):
-    confirm_word("reset-" + name, "주의: %s 클러스터를 모든 노드에서 삭제합니다 (Kubespray reset.yml). 되돌릴 수 없습니다." % name)
-    runner(ctx, name, ["-e", "reset_confirmation=yes", "reset.yml"], "reset")
-    for s in ("deployed", "kubeconfig"):
-        ctx.state["clusters"][name]["steps"].pop(s, None)
+# --------------------------------------------------------------------------- uninstall (re-install)
+def remove_kube_context(name):
+    homes = [os.path.expanduser("~")]
+    su = os.environ.get("SUDO_USER")
+    if su and su != "root":
+        homes.append(os.path.expanduser("~" + su))
+    for home in homes:
+        kcfg = os.path.join(home, ".kube", "config")
+        if os.path.exists(kcfg) and shutil.which("kubectl"):
+            for sub, item in (("delete-context", name), ("delete-cluster", name), ("delete-user", name + "-admin")):
+                sh(["kubectl", "--kubeconfig", kcfg, "config", sub, item], capture=True, check=False)
+            ok("kubeconfig context '%s' 삭제: %s" % (name, kcfg))
+
+
+def cmd_uninstall_cluster(ctx, name):
+    """Remove the Kubernetes cluster from every node (Kubespray reset.yml / kubeadm reset) so it can be installed again."""
+    c, st = cluster_def(name), ctx.state["clusters"][name]
+    require_settings(ctx, name)
+    title("클러스터 삭제 (uninstall) · [%s] · %s" % (name, engine_label(c)))
+    table([[n["name"], n["ip"], role_label(n["roles"])] for n in st["nodes"]], ["노드", "IP", "역할"])
+    print("  삭제 대상: kubelet·컨테이너 런타임·etcd 데이터·CNI 설정·인증서·kubeconfig (노드 OS와 데이터 디스크는 유지)")
+    confirm_word("uninstall-" + name, "주의: [%s] 클러스터를 위 모든 노드에서 삭제합니다. 되돌릴 수 없습니다." % name)
+    restore = yes("노드의 Playce 준비 설정(OS 저장소 전환·패키지 버전 고정·/etc/hosts·NTP·튜닝)도 원래대로 되돌릴까요?", False)
+    t0 = time.time()
+    if engine_of(c) == "kubeadm" or st.get("engine") == "kubeadm":
+        run_playce_book(ctx, name, "kubeadm-reset.yml", {"playce_cluster_name": name}, "uninstall")
+    else:
+        runner(ctx, name, ["-e", "reset_confirmation=yes", "reset.yml"], "uninstall")
+    if restore:
+        pv = os.path.join(ctx.work, "vars", name, "prepare-vars.json")
+        pk = (json.load(open(pv)).get("playce_packages") or []) if os.path.exists(pv) else []
+        run_playce_book(ctx, name, "unprepare.yml", {"playce_packages": pk}, "unprepare")
+    remove_kube_context(name)
+    for k in ("deployed", "kubeconfig", "validated") + (("prepared", "checked") if restore else ()):
+        st["steps"].pop(k, None)
+    st.pop("deployed_nodes", None)
+    st.pop("inventory_choice", None)
     ctx.save()
+    ok("[%s] 클러스터 삭제 완료 (%d분) — 다시 설치: install.sh deploy %s" % (name, (time.time() - t0) // 60, name))
 
 
-# --------------------------------------------------------------------------- wizard
-def wizard(ctx, cluster_arg):
-    title("Playce Kube Installer · 번들 %s" % BUNDLE["bundle_id"])
-    print("  설치 방식: %s · Deploy Node: %s · 기본 경로: %s · 클러스터: %s"
-          % (BUNDLE["mode"], ctx.bastion or "(현장 입력)", ctx.p.base, ", ".join(c["name"] for c in BUNDLE["clusters"])))
-    todo = sorted(set(x for c in BUNDLE["clusters"] for x in c.get("site_inputs") or []))
-    if todo:
-        print("  " + Y + "현장에서 입력할 값: " + ", ".join(todo) + X)
-    print("  순서: 번들 검증 → Deploy Node 환경 점검 → Deploy Node 구성(로컬 저장소·런타임·저장소·레지스트리) → "
-          "(클러스터별) 설정 확인 → 접속 테스트 → 노드 준비 → 설치 → kubeconfig")
-    if not ctx.state.get("steps", {}).get("verified") or yes("번들 검증을 다시 할까요?", False):
-        cmd_verify(ctx)
-    if not ctx.state.get("steps", {}).get("env") or yes("Deploy Node 환경 점검을 다시 할까요?", False):
-        cmd_env(ctx)
-    if not ctx.state.get("steps", {}).get("repo") or yes("Deploy Node 구성을 다시 할까요?", False):
-        cmd_repo(ctx)
-    for name in choose_clusters(ctx, cluster_arg):
-        st = ctx.state["clusters"][name]["steps"]
-        if st.get("deployed") and not yes("[%s]는 이미 설치되었습니다. 다시 진행할까요?" % name, False):
-            continue
-        review_settings(ctx, name)
-        cmd_check(ctx, name)
-        if not st.get("prepared") or yes("[%s] 노드 준비를 다시 실행할까요?" % name, False):
+def strip_block(path, begin, end):
+    try:
+        text = open(path).read()
+    except IOError:
+        return False
+    new = re.sub(re.escape(begin) + r".*?" + re.escape(end) + r"\n?", "", text, flags=re.S)
+    if new != text:
+        with open(path, "w") as f:
+            f.write(new)
+        return True
+    return False
+
+
+def cmd_uninstall_deploy(ctx):
+    """Remove what Deploy Node setup created (containers, data, local repository, NTP/hosts/firewall entries)."""
+    title("Deploy Node 구성 삭제 (uninstall) · %s" % ctx.p.base)
+    live = [n for n, cs in ctx.state.get("clusters", {}).items() if cs.get("steps", {}).get("deployed")]
+    if live:
+        warn("설치된 클러스터가 있습니다: %s — 노드는 이 Deploy Node의 레지스트리·저장소에서 이미지를 받습니다. "
+             "먼저 클러스터를 삭제하거나 다른 레지스트리로 옮기세요." % ", ".join(live))
+    ep = ctx.ep
+    print("  삭제 항목 (각 항목마다 확인):")
+    print("   - 컨테이너 playce-registry / playce-repository (이 Deploy Node에 만든 경우만)")
+    print("   - 이미지·저장소 데이터 %s/data/registry, %s" % (ctx.p.base, ctx.p.repos))
+    print("   - 로컬 OS 저장소 설정·패키지 버전 고정, NTP 서버 설정, /etc/hosts 항목, 방화벽 포트")
+    print("   - 상태 파일 (다음 실행을 처음부터)   ※ 번들 원본(%s)은 유지" % ctx.p.srcdata)
+    confirm_word("uninstall-deploy", "주의: 이 Deploy Node의 Playce Kube 구성을 삭제합니다.")
+    try:
+        detect_runtime(ctx, bootstrap=False)
+    except Abort:
+        ctx.rt = None
+    if ctx.rt:
+        mine = [n for n, mode in (("playce-registry", ep.get("registry_mode")), ("playce-repository", ep.get("repo_mode")))
+                if mode in ("local", None) and running(ctx, n)]
+        if mine and yes("컨테이너 삭제: %s ?" % ", ".join(mine), True):
+            for n in mine + ["playce-files"]:
+                rt(ctx, ["rm", "-f", n], capture=True, check=False)
+            ok("컨테이너 삭제: " + ", ".join(mine))
+        if yes("불러온 설치 이미지(Kubespray 실행·클러스터 이미지)도 런타임에서 지울까요?", False):
+            imgs = set(BUNDLE["asset_sets"][0]["images"] if BUNDLE["asset_sets"] else [])
+            for s_ in BUNDLE["asset_sets"]:
+                imgs |= set(s_["images"]) | set([s_["runner_image"]]) | set(s_["infra_images"].values())
+            for img in sorted(imgs):
+                rt(ctx, ["rmi", "-f", local_image(ctx, img)], capture=True, check=False)
+            ok("이미지 %d개 삭제 요청" % len(imgs))
+    for path, label in ((ctx.p.data_registry, "레지스트리 이미지 데이터"), (ctx.p.repos, "파일·OS 저장소 데이터 (설치 확인 결과 reports 포함)")):
+        if os.path.isdir(path) and os.listdir(path) and yes("%s 삭제: %s ?" % (label, path), False):
+            shutil.rmtree(path, ignore_errors=True)
+            os.makedirs(path)
+            ok("삭제: " + path)
+    lr = ctx.state.get("local_repo")
+    if lr and yes("로컬 OS 저장소 설정을 지우고 기존 OS 저장소 설정을 복원할까요?", True):
+        for f in ("/etc/apt/sources.list.d/playcecloud-local.list", "/etc/apt/preferences.d/playcecloud-local",
+                  "/etc/yum.repos.d/playcecloud-local.repo"):
+            if os.path.exists(f):
+                os.remove(f)
+        if lr.get("backup") and os.path.isdir(lr["backup"]):
+            for orig in lr.get("disabled") or []:
+                b = os.path.join(lr["backup"], os.path.basename(orig))
+                if os.path.exists(b) and not os.path.exists(orig):
+                    shutil.move(b, orig)
+        pins = os.path.join(ctx.p.conf_repo, "pinned-packages.txt")
+        if os.path.exists(pins):
+            pk = open(pins).read().split()
+            if lr.get("format") == "deb":
+                sh(["apt-mark", "unhold"] + pk, capture=True, check=False)
+            else:
+                sh(["dnf", "versionlock", "delete"] + pk, capture=True, check=False)
+            os.remove(pins)
+        ok("OS 저장소 설정 복원 · 패키지 버전 고정 해제")
+    conf = chrony_conf()
+    if conf and strip_block(conf, CHRONY_BEGIN, CHRONY_END):
+        svc = "chrony" if conf.startswith("/etc/chrony/") else "chronyd"
+        if shutil.which("systemctl"):
+            sh(["systemctl", "restart", svc], capture=True, check=False)
+        ok("NTP 서버 설정 제거: " + conf)
+    if ctx.persist and os.geteuid() == 0 and strip_block(HOSTS_FILE, HOSTS_BEGIN, HOSTS_END):
+        ok("/etc/hosts Playce 항목 제거")
+    ports = [p for p in (ep.get("files_port"), ep.get("registry_port")) if p]
+    if ports and quiet_out(["systemctl", "is-active", "firewalld"]) == "active":
+        for p in ports:
+            sh(["firewall-cmd", "--permanent", "--remove-port=%d/tcp" % p], capture=True, check=False)
+        sh(["firewall-cmd", "--permanent", "--remove-service=ntp"], capture=True, check=False)
+        sh(["firewall-cmd", "--reload"], capture=True, check=False)
+        ok("firewalld 포트 닫음: " + ", ".join(map(str, ports)))
+    if os.path.isdir(ctx.p.kubespray) and yes("Kubespray 작업 디렉터리(%s, 인벤토리 포함)도 삭제할까요?" % ctx.p.kubespray, False):
+        shutil.rmtree(ctx.p.kubespray, ignore_errors=True)
+    if yes("상태 파일을 보관 처리할까요? (다음 install.sh 실행이 처음부터 진행됩니다)", True):
+        bak = ctx.p.state_dir + ".bak-" + datetime.datetime.now().strftime("%Y%m%d%H%M%S")
+        os.rename(ctx.p.state_dir, bak)
+        ctx.persist = False
+        ok("상태 파일 보관: " + bak)
+    ok("Deploy Node 구성 삭제 완료 — 다시 구성: sudo ./install.sh (또는 install.sh repo)")
+
+
+# --------------------------------------------------------------------------- install check · performance test
+def kubectl_for(ctx, name):
+    if shutil.which("kubectl") is None:
+        install_kubectl(ctx)
+    cfg = os.path.join(ctx.inv_dir(name), "artifacts", "admin.conf")
+    if ctx.state["clusters"][name]["steps"].get("kubeconfig"):
+        return ["kubectl", "--context", name]
+    if os.path.exists(cfg):
+        return ["kubectl", "--kubeconfig", cfg]
+    raise Abort("[%s] kubeconfig가 없습니다 — 설치(deploy)와 kubeconfig 단계를 먼저 완료하세요" % name)
+
+
+def test_image(ctx, name):
+    imgs = []
+    for s_ in BUNDLE["asset_sets"]:
+        imgs += [i for i in s_["images"] if re.search(r"/nginx:[^/]*alpine", i)]
+    img = imgs[0] if imgs else "docker.io/library/nginx:alpine"
+    return ("%s/%s" % (ctx.registry_ref(), strip_registry(img))) if BUNDLE["mode"] == "airgap" else img
+
+
+VALIDATE_NS = "playce-validate"
+
+
+def cmd_validate(ctx, name):
+    """Install check + basic performance test. Results are kept per run (date-time) under the Deploy Node file
+    repository: <repository>/reports/<cluster>/<YYYYmmdd-HHMMSS>/ (browsable and downloadable as .tar.gz)."""
+    c, st = cluster_def(name), ctx.state["clusters"][name]
+    k = kubectl_for(ctx, name)
+    ts = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    out_dir = os.path.join(ctx.p.repos, "reports", name, ts)
+    os.makedirs(out_dir)
+    title("[%s] 설치 확인 · 성능 시험 (%s)" % (name, ts))
+    results, raw = [], {}
+
+    def run(args, timeout=120):
+        p = subprocess.run(k + args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True, timeout=timeout)
+        return p.returncode, p.stdout
+
+    def record(cat, item, okv, detail, value=None):
+        results.append({"category": cat, "item": item, "ok": bool(okv), "detail": detail, "value": value})
+        (ok if okv else bad)("%-10s %-24s %s" % (cat, item, detail))
+
+    # 1) nodes / system pods / API health
+    rc, out = run(["get", "nodes", "-o", "wide"])
+    raw["nodes.txt"] = out
+    rows = [l.split() for l in out.splitlines()[1:] if l.strip()]
+    ready = [r for r in rows if len(r) > 1 and r[1] == "Ready"]
+    record("설치 확인", "노드 Ready", rc == 0 and rows and len(ready) == len(rows), "%d/%d Ready" % (len(ready), len(rows)))
+    rc, out = run(["get", "pods", "-A", "-o", "wide"])
+    raw["pods.txt"] = out
+    badp = [l for l in out.splitlines()[1:] if l.strip() and not re.search(r"\s(Running|Completed|Succeeded)\s", l)]
+    record("설치 확인", "시스템 Pod", rc == 0 and not badp, "비정상 %d개" % len(badp) + (": " + "; ".join(x.split()[1] for x in badp[:5]) if badp else ""))
+    rc, out = run(["get", "--raw", "/readyz?verbose"])
+    raw["readyz.txt"] = out
+    record("설치 확인", "API Server /readyz", rc == 0 and "readyz check passed" in out, "passed" if rc == 0 else out.strip()[-120:])
+    rc, out = run(["version", "-o", "json"])
+    try:
+        sv = json.loads(out)["serverVersion"]["gitVersion"]
+    except (ValueError, KeyError):
+        sv = "?"
+    record("설치 확인", "Kubernetes 버전", sv.lstrip("v") == (c.get("kube_version") or sv.lstrip("v")), sv)
+    # 2) API latency (performance)
+    lat = []
+    for _ in range(10):
+        t = time.time()
+        run(["get", "--raw", "/version"])
+        lat.append((time.time() - t) * 1000)
+    lat.sort()
+    record("성능", "API 응답 (kubectl, 10회)", lat[len(lat) // 2] < 1000, "중앙값 %.0f ms · 최대 %.0f ms" % (lat[len(lat) // 2], lat[-1]),
+           {"p50_ms": round(lat[len(lat) // 2]), "max_ms": round(lat[-1])})
+    # 3) workload: DNS, pod/service network, throughput, pod start time
+    img = test_image(ctx, name)
+    run(["delete", "namespace", VALIDATE_NS, "--ignore-not-found", "--wait=true"], timeout=180)
+    run(["create", "namespace", VALIDATE_NS])
+    workers = [n["name"] for n in st["nodes"] if set(n["roles"]) & {"worker"}] or [n["name"] for n in st["nodes"]]
+    manifest = {
+        "apiVersion": "v1", "kind": "List", "items": [
+            {"apiVersion": "apps/v1", "kind": "Deployment", "metadata": {"name": "web", "namespace": VALIDATE_NS},
+             "spec": {"replicas": min(2, len(workers)), "selector": {"matchLabels": {"app": "web"}},
+                      "template": {"metadata": {"labels": {"app": "web"}}, "spec": {
+                          "tolerations": [{"operator": "Exists"}],
+                          "affinity": {"podAntiAffinity": {"preferredDuringSchedulingIgnoredDuringExecution": [
+                              {"weight": 100, "podAffinityTerm": {"topologyKey": "kubernetes.io/hostname",
+                                                                  "labelSelector": {"matchLabels": {"app": "web"}}}}]}},
+                          "containers": [{"name": "web", "image": img, "command": ["sh", "-c",
+                                          "dd if=/dev/zero of=/usr/share/nginx/html/blob bs=1M count=200 2>/dev/null; exec nginx -g 'daemon off;'"],
+                                          "readinessProbe": {"httpGet": {"path": "/blob", "port": 80}, "periodSeconds": 2}}]}}}},
+            {"apiVersion": "v1", "kind": "Service", "metadata": {"name": "web", "namespace": VALIDATE_NS},
+             "spec": {"selector": {"app": "web"}, "ports": [{"port": 80}]}},
+        ]}
+    mf = os.path.join(out_dir, "validate-workload.json")
+    json.dump(manifest, open(mf, "w"), indent=2)
+    t0 = time.time()
+    run(["apply", "-f", mf])
+    rc, out = run(["-n", VALIDATE_NS, "rollout", "status", "deploy/web", "--timeout=240s"], timeout=260)
+    start_s = time.time() - t0
+    record("설치 확인", "업무 Pod 배포 (이미지 %s)" % img.split("/")[-1], rc == 0, "Ready %.0f초 (이미지 Pull 포함)" % start_s if rc == 0 else out.strip()[-160:],
+           {"rollout_seconds": round(start_s, 1)})
+    rc, out = run(["-n", VALIDATE_NS, "get", "pods", "-l", "app=web", "-o", "jsonpath={range .items[*]}{.status.podIP} {.spec.nodeName}{\"\\n\"}{end}"])
+    pods = [l.split() for l in out.splitlines() if len(l.split()) == 2]
+    client = ["-n", VALIDATE_NS, "run", "probe-%d" % int(time.time()), "--rm", "-i", "--restart=Never", "--image", img,
+              "--overrides", json.dumps({"spec": {"tolerations": [{"operator": "Exists"}]}}), "--command", "--", "sh", "-c"]
+    rc, out = run(client + ["nslookup kubernetes.default.svc.cluster.local 2>&1 || nslookup kubernetes.default 2>&1"], timeout=180)
+    raw["dns.txt"] = out
+    record("설치 확인", "클러스터 DNS", rc == 0 and "Address" in out and "can't resolve" not in out, "kubernetes.default 조회 " + ("성공" if rc == 0 else "실패"))
+    rc, out = run(client + ["wget -q -O /dev/null -T 10 http://web.%s.svc/ && echo SVC-OK" % VALIDATE_NS], timeout=180)
+    record("설치 확인", "Service 통신 (ClusterIP)", "SVC-OK" in out, "web.%s.svc" % VALIDATE_NS + (" 성공" if "SVC-OK" in out else " 실패"))
+    thr = []
+    for ip, node in pods:
+        rc, out = run(client + ["time wget -q -O /dev/null http://%s/blob" % ip], timeout=240)
+        raw.setdefault("throughput.txt", "")
+        raw["throughput.txt"] += "## %s (%s)\n%s\n" % (ip, node, out)
+        m = re.search(r"real\s+(?:(\d+)m\s*)?([\d.]+)s", out)
+        if rc == 0 and m:
+            sec = int(m.group(1) or 0) * 60 + float(m.group(2))
+            thr.append((node, 200 / max(sec, 0.001)))
+    if thr:
+        record("성능", "Pod 간 전송 (200 MiB HTTP)", True, " · ".join("%s %.0f MiB/s" % (n, v) for n, v in thr),
+               {"MiB_per_s": dict((n, round(v)) for n, v in thr)})
+    else:
+        record("성능", "Pod 간 전송 (200 MiB HTTP)", False, "측정 실패 (throughput.txt 참고)")
+    # 4) storage (only when a StorageClass exists)
+    rc, out = run(["get", "storageclass", "-o", "name"])
+    sc = [l.split("/")[-1] for l in out.splitlines() if l.strip()] if rc == 0 else []
+    if sc:
+        pvc = {"apiVersion": "v1", "kind": "List", "items": [
+            {"apiVersion": "v1", "kind": "PersistentVolumeClaim", "metadata": {"name": "probe", "namespace": VALIDATE_NS},
+             "spec": {"accessModes": ["ReadWriteOnce"], "resources": {"requests": {"storage": "1Gi"}}}},
+            {"apiVersion": "v1", "kind": "Pod", "metadata": {"name": "disk", "namespace": VALIDATE_NS},
+             "spec": {"restartPolicy": "Never", "tolerations": [{"operator": "Exists"}],
+                      "containers": [{"name": "d", "image": img, "command": ["sh", "-c",
+                                      "time dd if=/dev/zero of=/data/f bs=1M count=256 conv=fsync 2>&1; sync"],
+                                      "volumeMounts": [{"name": "v", "mountPath": "/data"}]}],
+                      "volumes": [{"name": "v", "persistentVolumeClaim": {"claimName": "probe"}}]}}]}
+        pf = os.path.join(out_dir, "validate-storage.json")
+        json.dump(pvc, open(pf, "w"), indent=2)
+        run(["apply", "-f", pf])
+        rc, out = run(["-n", VALIDATE_NS, "wait", "--for=jsonpath={.status.phase}=Succeeded", "pod/disk", "--timeout=180s"], timeout=200)
+        _, log = run(["-n", VALIDATE_NS, "logs", "disk"])
+        raw["storage.txt"] = log
+        m = re.search(r"real\s+(?:(\d+)m\s*)?([\d.]+)s", log)
+        if rc == 0 and m:
+            sec = int(m.group(1) or 0) * 60 + float(m.group(2))
+            record("성능", "스토리지 쓰기 (%s, 256 MiB fsync)" % sc[0], True, "%.0f MiB/s" % (256 / max(sec, 0.001)), {"MiB_per_s": round(256 / max(sec, 0.001))})
+        else:
+            record("설치 확인", "PVC (%s)" % sc[0], False, "PVC 생성·쓰기 실패 (storage.txt 참고)")
+    else:
+        results.append({"category": "성능", "item": "스토리지", "ok": True, "detail": "StorageClass 없음 — 스토리지 시험 생략 (CSI 구성 후 다시 실행)", "value": None})
+        warn("StorageClass 없음 — 스토리지 시험은 CSI(NFS-CSI 등) 구성 후 다시 실행하세요")
+    run(["delete", "namespace", VALIDATE_NS, "--wait=false"])
+    # report files (per run, date-time folder) + archive for download
+    passed = all(r["ok"] for r in results)
+    rep = {"cluster": name, "run": ts, "engine": engine_label(c), "kubernetes": c.get("kube_version"), "passed": passed,
+           "nodes": [{"name": n["name"], "ip": n["ip"], "roles": n["roles"]} for n in st["nodes"]], "results": results,
+           "note": "성능 값은 이 시점·이 환경의 참고 측정치입니다 (보장 수치 아님)."}
+    json.dump(rep, open(os.path.join(out_dir, "report.json"), "w"), indent=2, ensure_ascii=False)
+    lines = ["Playce Kube 설치 확인·성능 시험 보고서", "=" * 44, "클러스터: %s   실행: %s   결과: %s" % (name, ts, "통과" if passed else "확인 필요"),
+             "엔진: %s   Kubernetes: %s" % (engine_label(c), c.get("kube_version")), ""]
+    for r in results:
+        lines.append("[%s] %-6s %-28s %s" % ("OK " if r["ok"] else "FAIL", r["category"], r["item"], r["detail"]))
+    lines += ["", rep["note"], "원본 출력: " + ", ".join(sorted(raw))]
+    open(os.path.join(out_dir, "report.txt"), "w").write("\n".join(lines) + "\n")
+    for fn, text in raw.items():
+        open(os.path.join(out_dir, fn), "w").write(text)
+    with tarfile.open(os.path.join(os.path.dirname(out_dir), ts + ".tar.gz"), "w:gz") as tf:
+        tf.add(out_dir, arcname="%s-%s" % (name, ts))
+    for d in (os.path.join(ctx.p.repos, "reports"), os.path.dirname(out_dir), out_dir):
+        os.chmod(d, 0o755)
+    ctx.mark(name, "validated", ts)
+    print("")
+    (ok if passed else warn)("설치 확인·성능 시험 %s — 보고서: %s" % ("통과" if passed else "확인 필요 항목 있음", os.path.join(out_dir, "report.txt")))
+    if ctx.ep.get("repo_mode") in ("local", "existing-local"):
+        print("  웹에서 보기·다운로드: %s/reports/%s/   (실행별 폴더 %s/ · 압축 %s.tar.gz)" % (ctx.files_base(), name, ts, ts))
+    return rep
+
+
+# --------------------------------------------------------------------------- existing cluster: settings files / changes
+def cmd_config(ctx, name):
+    """Look at (and edit) the cluster's settings files at the Deploy Node, compare with this bundle, apply changes."""
+    c, st = cluster_def(name), ctx.state["clusters"][name]
+    inv = ctx.inv_dir(name)
+    while True:
+        title("[%s] 클러스터 설정 파일 확인·변경 (%s)" % (name, inv))
+        files = []
+        if os.path.isdir(inv):
+            for root, _, fs in os.walk(inv):
+                if "artifacts" in root.split(os.sep) or "credentials" in root.split(os.sep):
+                    continue
+                files += sorted(os.path.relpath(os.path.join(root, f), inv) for f in fs if ".bak-" not in f)
+        new = bundle_group_vars(ctx, name) if (ctx.bastion or ctx.ep.get("registry") or BUNDLE["mode"] != "airgap") else {}
+        rows = []
+        for i, rel in enumerate(files, 1):
+            mark = "" if rel not in new else ("같음" if open(os.path.join(inv, rel)).read() == new[rel] else "번들과 다름")
+            rows.append([i, rel, datetime.datetime.fromtimestamp(os.path.getmtime(os.path.join(inv, rel))).strftime("%m-%d %H:%M"), mark])
+        if rows:
+            table(rows, ["#", "파일", "수정", "새 번들 대비"])
+        else:
+            warn("아직 설정 파일이 없습니다 — 설정 확인/설치 단계에서 생성됩니다")
+        added = [n["name"] for n in st["nodes"] if n.get("name") and n["name"] not in (st.get("deployed_nodes") or [])] \
+            if st["steps"].get("deployed") else []
+        print("  v<번호> 보기   e<번호> 편집   d<번호> 새 번들과 차이   r 새 번들 설정으로 다시 만들기")
+        print("  n 노드·IP·SSH 설정   a 변경 반영 (클러스터 설정 재적용)" +
+              ("   s 추가 노드 %s 합류" % ",".join(added) if added else "") + "   q 돌아가기")
+        v = ask("선택", "q")
+        m = re.match(r"^([ved])\s*(\d+)$", v)
+        if v == "q":
+            return
+        if m and 1 <= int(m.group(2)) <= len(files):
+            rel = files[int(m.group(2)) - 1]
+            path = os.path.join(inv, rel)
+            if m.group(1) == "v":
+                print(open(path).read())
+            elif m.group(1) == "e":
+                edit_file(path)
+                st["inventory_choice"] = "keep"     # keep site edits on later runs
+                ok("수정한 값은 다음 실행에서도 유지됩니다 (새 번들로 덮어쓰려면 r)")
+            elif rel in new:
+                show_diff(path, new[rel], rel)
+            else:
+                print("  새 번들에 없는 파일입니다")
+        elif v == "r":
+            st["inventory_choice"] = "bundle"
+            render_inventory(ctx, name)
+            ok("새 번들 설정으로 다시 만들었습니다 (기존 파일은 .bak-<시각>)")
+        elif v == "n":
+            review_settings(ctx, name)
+        elif v == "a":
+            cmd_apply(ctx, name)
+        elif v == "s" and added:
+            cmd_apply(ctx, name, scale=added)
+        ctx.save()
+
+
+def cmd_apply(ctx, name, scale=None):
+    """Apply changed settings to an installed cluster (Kubespray cluster.yml / scale.yml, kubeadm playbook re-run)."""
+    c, st = cluster_def(name), ctx.state["clusters"][name]
+    require_settings(ctx, name)
+    if not st["steps"].get("deployed"):
+        warn("[%s]는 아직 설치되지 않았습니다 — 설치를 진행합니다" % name)
+        return cmd_deploy(ctx, name)
+    if scale is None:
+        scale = [n["name"] for n in st["nodes"] if n["name"] not in (st.get("deployed_nodes") or [])]
+    if scale:
+        title("[%s] 노드 추가: %s" % (name, ", ".join(scale)))
+        confirm_word(name, "추가 노드에 Kubernetes를 설치하고 클러스터에 합류시킵니다.")
+        if yes("노드 준비(저장소·패키지·튜닝)를 먼저 실행할까요? (기존 노드는 변경 없음)", True):
             cmd_prepare(ctx, name)
-        cmd_deploy(ctx, name)
-    title("완료")
-    cmd_status(ctx)
-    cmd_contexts(ctx)
+        if engine_of(c) == "kubeadm":
+            run_playce_book(ctx, name, "kubeadm.yml", kubeadm_vars(ctx, name), "scale")
+        else:
+            runner(ctx, name, ["scale.yml", "--limit", ",".join(scale)], "scale")
+    else:
+        title("[%s] 설정 변경 반영 (%s)" % (name, engine_label(c)))
+        confirm_word(name, "설치된 클러스터에 현재 설정 파일을 다시 적용합니다 (구성 요소가 재시작될 수 있습니다).")
+        if engine_of(c) == "kubeadm":
+            run_playce_book(ctx, name, "kubeadm.yml", kubeadm_vars(ctx, name), "apply")
+        else:
+            runner(ctx, name, ["cluster.yml"], "apply")
+    st["deployed_nodes"] = [n["name"] for n in st["nodes"]]
+    ctx.mark(name, "applied", datetime.datetime.now().isoformat())
+    ok("반영 완료")
+
+
+# --------------------------------------------------------------------------- menu (Deploy Node / Cluster separated)
+def deploy_done(ctx):
+    return bool(ctx.state.get("steps", {}).get("repo"))
+
+
+def show_menu(ctx):
+    s_ = ctx.state.get("steps", {})
+    chk = lambda v: (G + "✔" + X) if v else "-"
+    title("Playce Kube Installer · 번들 %s · %s" % (BUNDLE["bundle_id"], "Air-gap" if BUNDLE["mode"] == "airgap" else "Online"))
+    print("  " + B + "▣ Deploy Node 구성" + X + "  (%s)  주소 %s · 기본 경로 %s" % (
+        G + "완료" + X if deploy_done(ctx) else Y + "미완료" + X, ctx.bastion or "(현장 입력)", ctx.p.base))
+    if BUNDLE["mode"] == "airgap" and deploy_done(ctx):
+        print("     저장소 %s · 레지스트리 %s" % (ctx.files_base(), ctx.registry_ref()))
+    print("     1) 번들 검증 %s    2) 환경 점검 %s    3) Deploy Node 구성 (로컬 OS 저장소·런타임·파일 저장소·레지스트리·이미지·NTP) %s"
+          % (chk(s_.get("verified")), chk(s_.get("env")), chk(s_.get("repo"))))
+    print("\n  " + B + "▣ Kubernetes 클러스터 구성" + X)
+    rows = []
+    for c in BUNDLE["clusters"]:
+        cs = ctx.state["clusters"][c["name"]]
+        stp = cs["steps"]
+        rows.append([c["name"], engine_label(c), c.get("kube_version") or "-", len(cs["nodes"]), chk(stp.get("checked")),
+                     chk(stp.get("prepared")), chk(stp.get("deployed")), stp.get("validated") or "-"])
+    table(rows, ["클러스터", "엔진", "K8s", "노드", "테스트", "준비", "설치", "설치 확인"])
+    print("     4) 클러스터 설치 (설정 확인 → 접속 테스트 → 노드 준비 → 설치 → kubeconfig → 설치 확인)")
+    print("     5) 노드·IP·SSH 설정 확인·수정        6) 설치 확인·성능 시험 (결과: 저장소 웹 /reports/)")
+    print("     7) 클러스터 설정 파일 확인·변경 반영 (기존 클러스터 수정·노드 추가)")
+    print("\n  " + B + "▣ 삭제 (재설치용)" + X)
+    print("     8) 클러스터 삭제 (uninstall cluster)   9) Deploy Node 구성 삭제 (uninstall deploy)")
+    print("\n     s) 상태   q) 종료   [Enter] 다음 단계 자동 진행")
+
+
+def auto_flow(ctx, cluster_arg):
+    """Next steps in order: Deploy Node (verify → env → setup), then each cluster not installed yet."""
+    if not ctx.state.get("steps", {}).get("verified"):
+        cmd_verify(ctx)
+    if not ctx.state.get("steps", {}).get("env"):
+        cmd_env(ctx)
+    if not deploy_done(ctx):
+        cmd_repo(ctx)
+    todo = [n for n in choose_clusters(ctx, cluster_arg) if not ctx.state["clusters"][n]["steps"].get("deployed")]
+    if not todo:
+        ok("Deploy Node 구성과 모든 클러스터 설치가 완료되어 있습니다 — 메뉴에서 설치 확인·변경 반영·삭제를 선택하세요")
+    for name in todo:
+        install_cluster(ctx, name)
+
+
+def install_cluster(ctx, name):
+    st = ctx.state["clusters"][name]["steps"]
+    review_settings(ctx, name)
+    cmd_check(ctx, name)
+    if not st.get("prepared") or yes("[%s] 노드 준비를 다시 실행할까요?" % name, False):
+        cmd_prepare(ctx, name)
+    cmd_deploy(ctx, name)
+
+
+def wizard(ctx, cluster_arg):
+    todo = sorted(set(x for c in BUNDLE["clusters"] for x in c.get("site_inputs") or []))
+    if ASSUME_YES:
+        title("Playce Kube Installer · 번들 %s" % BUNDLE["bundle_id"])
+        auto_flow(ctx, cluster_arg)
+        title("완료")
+        cmd_status(ctx)
+        return
+    while True:
+        show_menu(ctx)
+        if todo and not deploy_done(ctx):
+            print("  " + Y + "현장에서 입력할 값: " + ", ".join(todo) + X)
+        v = ask("선택", "")
+        try:
+            if v == "":
+                auto_flow(ctx, cluster_arg)
+            elif v == "1":
+                cmd_verify(ctx)
+            elif v == "2":
+                cmd_env(ctx)
+            elif v == "3":
+                cmd_repo(ctx)
+            elif v in ("4", "5", "6", "7", "8"):
+                if v == "4" and BUNDLE["mode"] == "airgap" and not deploy_done(ctx):
+                    warn("Deploy Node 구성(3)을 먼저 완료해야 합니다")
+                    continue
+                for name in choose_clusters(ctx, cluster_arg):
+                    {"4": install_cluster, "5": review_settings, "6": cmd_validate, "7": cmd_config,
+                     "8": cmd_uninstall_cluster}[v](ctx, name)
+            elif v == "9":
+                cmd_uninstall_deploy(ctx)
+                return
+            elif v == "s":
+                cmd_status(ctx)
+            elif v == "q":
+                return
+        except Abort as e:
+            print("\n" + R + "중단: " + str(e) + X + "  (메뉴로 돌아갑니다)")
 
 
 def main():
@@ -2269,8 +2930,9 @@ def main():
     ap = argparse.ArgumentParser(description="Playce Kube air-gap installer (run on the Deploy Node as root)")
     ap.add_argument("command", nargs="?", default="wizard",
                     choices=["wizard", "verify", "env", "repo", "check", "prepare", "deploy", "ntp", "kubeconfig", "status",
-                             "contexts", "reset"])
-    ap.add_argument("cluster", nargs="?", help="cluster name (or 'all')")
+                             "contexts", "reset", "validate", "config", "apply", "uninstall"])
+    ap.add_argument("cluster", nargs="?", help="cluster name (or 'all'); uninstall: 'deploy' or 'cluster'")
+    ap.add_argument("name", nargs="?", help="uninstall cluster <name>")
     ap.add_argument("--base", default=os.environ.get("PLAYCE_BASE") or DEFAULT_BASE,
                     help="Deploy Node base directory (default %s)" % DEFAULT_BASE)
     ap.add_argument("--yes", action="store_true", help="accept defaults (non-interactive); destructive confirmations still apply defaults")
@@ -2296,7 +2958,17 @@ def main():
             cmd_env(ctx)
         elif a.command == "repo":
             cmd_repo(ctx)
-        elif a.command in ("check", "prepare", "deploy", "ntp", "kubeconfig", "reset"):
+        elif a.command == "uninstall":
+            if a.cluster == "deploy":
+                cmd_uninstall_deploy(ctx)
+            elif a.cluster == "cluster":
+                for name in choose_clusters(ctx, a.name):
+                    cmd_uninstall_cluster(ctx, name)
+            else:
+                raise Abort("사용법: install.sh uninstall cluster <이름|all>  또는  install.sh uninstall deploy")
+        elif a.command in ("check", "prepare", "deploy", "ntp", "kubeconfig", "reset", "validate", "config", "apply"):
+            if a.command == "reset":
+                a.command = "uninstall_cluster"
             for name in choose_clusters(ctx, a.cluster):
                 if a.command == "check":
                     review_settings(ctx, name)

@@ -198,8 +198,12 @@ class TestReadiness(BundleCase):
         self.assertIn("설계 3대 → 입력 1대", cnt["message"])
 
     def test_unconfirmed_draft_and_non_kubespray_blocked(self):
-        _, cl = self.cluster(engine="kubeadm")
+        _, cl = self.cluster(engine="capi")
         self.assertIn("ENGINE_SUPPORTED", self.codes(self.s.bundle_readiness(ALICE, cl["id"], mode="online")))
+
+    def test_kubeadm_bundle_is_air_gap_only(self):
+        _, cl = self.cluster(engine="kubeadm")
+        self.assertEqual(self.codes(self.s.bundle_readiness(ALICE, cl["id"], mode="online")), {"KUBEADM_MODE"})
 
     def test_unverified_release_requires_ack(self):
         _, cl = self.cluster()

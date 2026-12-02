@@ -880,7 +880,9 @@ class Store:
         draft = self.get_draft(p, cluster_id, revision if isinstance(revision, int) else None)
         design = draft["design"]
         spec = self.compose_spec(cluster_id, design)
-        rel_cat = self.releases.get(spec["cluster"].get("engine"))
+        # kubeadm bundles use the same Kubespray asset sets (binaries + images), so the Kubespray release catalog applies
+        eng = spec["cluster"].get("engine")
+        rel_cat = self.releases.get("kubespray" if eng == "kubeadm" else eng)
         line, err, verified = None, "no release catalog for engine", False
         if rel_cat:
             res = rel_cat.resolve(design.get("engine_release"))
@@ -980,7 +982,7 @@ class Store:
         with self._tx() as conn:
             conn.execute(
                 "INSERT INTO installer_bundles(id, cluster_id, customer_id, spec_revision, mode, engine, engine_release, kubernetes_version, state, installable, filename, size, sha256, manifest_json, readiness_json, error, unverified_release_accepted, created_by, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                (bid, ids[0], rows[0]["customer_id"], first.revision, mode, "kubespray", first.release_line["tag"],
+                (bid, ids[0], rows[0]["customer_id"], first.revision, mode, first.spec["cluster"].get("engine") or "kubespray", first.release_line["tag"],
                  first.readiness.kubernetes_version, state, 1 if built else 0, built.filename if built else None,
                  built.size if built else None, built.sha256 if built else None,
                  json.dumps(built.manifest, ensure_ascii=False) if built else None,
@@ -1054,6 +1056,18 @@ class Store:
         return [self._job_view(j) for j in jobs] + [self._bundle_view(dict(r)) for r in
                 self._q("SELECT * FROM installer_bundles WHERE cluster_id=? OR manifest_json LIKE ? ORDER BY created_at DESC",
                         (cluster_id, f'%"cluster_id": "{cluster_id}"%'))]
+
+    def list_all_bundles(self, p: Principal) -> list[dict]:
+        """Every bundle the principal may see (all customers, all clusters, newest first) — full history."""
+        names = {r["id"]: r["name"] for r in self._q("SELECT id, name FROM customers")}
+        with self._jobs_lock:
+            jobs = [dict(j) for j in self._bundle_jobs.values() if j["state"] == "BUILDING"]
+        out = [self._job_view(j) for j in jobs if self._granted(p, j["customer_id"])]
+        out += [self._bundle_view(dict(r)) for r in self._q("SELECT * FROM installer_bundles ORDER BY created_at DESC")
+                if self._granted(p, r["customer_id"])]
+        for b in out:
+            b["customer_name"] = names.get(b["customer_id"])
+        return out
 
     def bundle_file(self, p: Principal, bid: str) -> tuple[Path, str]:
         b = self._bundle_row(p, bid)
@@ -1212,10 +1226,14 @@ class Store:
         for cu in self.list_customers(p):
             site = self._q1("SELECT * FROM sites WHERE customer_id=? ORDER BY created_at, id LIMIT 1", (cu["id"],))
             customers.append({"id": cu["id"], "code": cu["code"], "name": cu["name"], "site": site["name"] if site else "",
+                              "siteId": site["id"] if site else None,
+                              "projects": [{"id": r["id"], "code": r["code"] or "", "name": r["name"], "year": r["build_year"]}
+                                           for r in self._q("SELECT * FROM projects WHERE customer_id=? ORDER BY created_at, id", (cu["id"],))],
+                              "bundles": self._q1("SELECT COUNT(*) FROM installer_bundles WHERE customer_id=?", (cu["id"],))[0],
                               "description": "", "status": "활성", "access_role": cu.get("access_role")})
             for b in self._q("SELECT * FROM bastions WHERE customer_id=? ORDER BY created_at, id", (cu["id"],)):
-                bastions.append({"id": b["id"], "customerId": cu["id"], "name": b["name"], "host": b["host_fqdn"] or "",
-                                 "nfsExport": b["nfs_export"], "role": "install-upgrade-kubectl"})
+                bastions.append({"id": b["id"], "customerId": cu["id"], "siteId": b["site_id"], "name": b["name"],
+                                 "host": b["host_fqdn"] or "", "nfsExport": b["nfs_export"], "role": "install-upgrade-kubectl"})
             for cl in self._q(
                 "SELECT cl.*, s.name AS svc_name, s.env AS svc_env, pj.name AS prj_name, pj.code AS prj_code, pj.build_year, st.name AS site_name "
                 "FROM clusters cl JOIN services s ON s.id=cl.service_id JOIN projects pj ON pj.id=s.project_id JOIN sites st ON st.id=cl.site_id "

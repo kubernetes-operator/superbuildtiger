@@ -31,3 +31,5 @@ node scripts/e2e_build_plan_ui.mjs "http://127.0.0.1:$PORT" "$OUT"
 # Site-side check of the downloaded bundle: extract and run `install.sh verify` (checksums only, no changes)
 B=$(cat "$OUT/bundle-path.txt"); mkdir -p "$OUT/site" && tar -xf "$B" -C "$OUT/site"
 (cd "$OUT"/site/playce-kube-* && ./install.sh verify --base "$PWD/../../site-work" && python3 -c "import json;b=json.load(open('bundle.json'));print('  bundle.json:',b['mode'],[c['name'] for c in b['clusters']],[r['key'] for r in b['os_repos']])")
+# v0.9 Installer Builder page on the same server
+E2E_PASS="Fresh-Pass-42x" node scripts/e2e_builder_ui.mjs "http://127.0.0.1:$PORT" "$OUT"   # the v0.8 E2E changed the password

@@ -39,6 +39,10 @@ def user_command(args, getpass_fn=None) -> int:
             print(f"{args.user_cmd}d {args.username}")
         elif args.user_cmd == "list":
             print(json.dumps(users.list_users(), ensure_ascii=False, indent=2))
+        elif args.user_cmd == "policy":
+            pol = users.set_policy(min_length=args.min_length, min_character_classes=args.min_character_classes,
+                                   max_age_days=args.max_age_days, history=args.history)
+            print("password policy: " + json.dumps(pol))
         return 0
     except PolicyError as exc:
         print("REFUSED: " + "; ".join(exc.problems), file=sys.stderr)
@@ -81,10 +85,15 @@ def main(argv=None):
     a.add_argument("--assets-dir", default="var/assets")
     u = sub.add_parser("user", help="Manage password-file accounts (interactive password prompt)")
     usub = u.add_subparsers(dest="user_cmd", required=True)
-    for name in ("add", "passwd", "disable", "enable", "list"):
+    for name in ("add", "passwd", "disable", "enable", "list", "policy"):
         x = usub.add_parser(name)
         x.add_argument("--users-file", default=DEFAULT_USERS_FILE)
-        if name != "list":
+        if name == "policy":   # change the policy stored in an existing users file (no value = unchanged)
+            x.add_argument("--min-length", type=int)
+            x.add_argument("--min-character-classes", type=int)
+            x.add_argument("--max-age-days", type=int)
+            x.add_argument("--history", type=int)
+        elif name != "list":
             x.add_argument("username")
         if name in ("add", "passwd"):
             x.add_argument("--password-stdin", action="store_true", help="read the password from one stdin line")

@@ -1,0 +1,418 @@
+---
+# Playce Kube — Kubernetes with kubeadm (air-gap ready). Run by playce_installer (install.sh deploy) inside the
+# Kubespray runner image. Binaries come from the Deploy Node file repository (same offline files Kubespray uses),
+# images through the Deploy Node registry (containerd registry mirrors). Re-running is safe: init runs once,
+# nodes that already joined are skipped, new nodes join (scale).
+# Vars (playce_installer.kubeadm_vars): playce_bin, playce_kube_version, playce_registry_*, playce_mirrors,
+# playce_images, playce_cilium, playce_pod_cidr, playce_service_cidr, playce_cp_host/port, playce_kubeadm_api.
+
+- name: Playce Kube kubeadm — runtime and binaries on every node
+  hosts: k8s_cluster
+  become: true
+  gather_facts: true
+  any_errors_fatal: true
+  vars:
+    dl: /var/lib/playce-dl
+    upstream:
+      docker.io: https://registry-1.docker.io
+      registry.k8s.io: https://registry.k8s.io
+      quay.io: https://quay.io
+      ghcr.io: https://ghcr.io
+  tasks:
+    - name: Directories
+      ansible.builtin.file: {path: "{{ item }}", state: directory, mode: "0755"}
+      loop: [/opt/cni/bin, /etc/cni/net.d, /etc/containerd, /etc/containerd/certs.d, "{{ dl }}",
+             /etc/systemd/system/kubelet.service.d, /var/lib/kubelet, /etc/kubernetes/manifests, /usr/local/sbin]
+
+    - name: Download binaries from the Deploy Node repository
+      ansible.builtin.get_url:
+        url: "{{ item.value }}"
+        dest: "{{ dl }}/{{ item.value | basename }}"
+        mode: "0644"
+        timeout: 120
+      loop: "{{ playce_bin | dict2items }}"
+      loop_control: {label: "{{ item.key }}"}
+
+    - name: containerd → /usr/local
+      ansible.builtin.unarchive: {src: "{{ dl }}/{{ playce_bin.containerd | basename }}", dest: /usr/local, remote_src: true}
+    - name: runc
+      ansible.builtin.copy: {src: "{{ dl }}/{{ playce_bin.runc | basename }}", dest: /usr/local/sbin/runc, mode: "0755", remote_src: true}
+    - name: CNI plugins
+      ansible.builtin.unarchive: {src: "{{ dl }}/{{ playce_bin.cni | basename }}", dest: /opt/cni/bin, remote_src: true}
+    - name: crictl
+      ansible.builtin.unarchive: {src: "{{ dl }}/{{ playce_bin.crictl | basename }}", dest: /usr/local/bin, remote_src: true}
+    - name: kubeadm / kubelet / kubectl
+      ansible.builtin.copy: {src: "{{ dl }}/{{ playce_bin[item] | basename }}", dest: "/usr/local/bin/{{ item }}", mode: "0755", remote_src: true}
+      loop: [kubeadm, kubelet, kubectl]
+
+    - name: containerd config
+      ansible.builtin.copy:
+        dest: /etc/containerd/config.toml
+        mode: "0644"
+        content: |
+          # Playce Kube (kubeadm) — images resolve through /etc/containerd/certs.d (Deploy Node registry mirrors)
+          {% if playce_containerd_major | int >= 2 %}
+          version = 3
+          [plugins.'io.containerd.cri.v1.images']
+            [plugins.'io.containerd.cri.v1.images'.pinned_images]
+              sandbox = "{{ playce_images.pause }}"
+            [plugins.'io.containerd.cri.v1.images'.registry]
+              config_path = "/etc/containerd/certs.d"
+          [plugins.'io.containerd.cri.v1.runtime'.containerd.runtimes.runc]
+            runtime_type = "io.containerd.runc.v2"
+            [plugins.'io.containerd.cri.v1.runtime'.containerd.runtimes.runc.options]
+              SystemdCgroup = true
+          {% else %}
+          version = 2
+          [plugins."io.containerd.grpc.v1.cri"]
+            sandbox_image = "{{ playce_images.pause }}"
+            [plugins."io.containerd.grpc.v1.cri".containerd.runtimes.runc]
+              runtime_type = "io.containerd.runc.v2"
+              [plugins."io.containerd.grpc.v1.cri".containerd.runtimes.runc.options]
+                SystemdCgroup = true
+            [plugins."io.containerd.grpc.v1.cri".registry]
+              config_path = "/etc/containerd/certs.d"
+          {% endif %}
+      register: playce_ctd_conf
+
+    - name: Registry mirror directories
+      ansible.builtin.file: {path: "/etc/containerd/certs.d/{{ item }}", state: directory, mode: "0755"}
+      loop: "{{ (playce_mirrors + [playce_registry_hostport]) | select | list }}"
+      when: playce_registry_url | length > 0
+
+    - name: Upstream registries → Deploy Node registry
+      ansible.builtin.copy:
+        dest: "/etc/containerd/certs.d/{{ item }}/hosts.toml"
+        mode: "0644"
+        content: |
+          server = "{{ upstream[item] | default('https://' + item) }}"
+          [host."{{ playce_registry_url }}{{ ('/v2/' + playce_registry_project) if playce_registry_project else '' }}"]
+            capabilities = ["pull", "resolve"]
+            skip_verify = true
+          {% if playce_registry_project %}
+            override_path = true
+          {% endif %}
+      loop: "{{ playce_mirrors }}"
+      when: playce_registry_url | length > 0
+      register: playce_ctd_hosts
+
+    - name: Deploy Node registry itself (plain http / self-signed)
+      ansible.builtin.copy:
+        dest: "/etc/containerd/certs.d/{{ playce_registry_hostport }}/hosts.toml"
+        mode: "0644"
+        content: |
+          server = "{{ playce_registry_url }}"
+          [host."{{ playce_registry_url }}"]
+            capabilities = ["pull", "resolve"]
+            skip_verify = true
+      when: playce_registry_url | length > 0
+
+    - name: containerd unit
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/containerd.service
+        mode: "0644"
+        content: |
+          [Unit]
+          Description=containerd container runtime (Playce Kube)
+          After=network.target local-fs.target
+          [Service]
+          ExecStartPre=-/sbin/modprobe overlay
+          ExecStart=/usr/local/bin/containerd
+          Type=notify
+          Delegate=yes
+          KillMode=process
+          Restart=always
+          RestartSec=5
+          LimitNPROC=infinity
+          LimitCORE=infinity
+          TasksMax=infinity
+          OOMScoreAdjust=-999
+          [Install]
+          WantedBy=multi-user.target
+
+    - name: crictl config
+      ansible.builtin.copy:
+        dest: /etc/crictl.yaml
+        mode: "0644"
+        content: "runtime-endpoint: unix:///run/containerd/containerd.sock\nimage-endpoint: unix:///run/containerd/containerd.sock\ntimeout: 30\n"
+
+    - name: kubelet unit
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/kubelet.service
+        mode: "0644"
+        content: |
+          [Unit]
+          Description=kubelet (Playce Kube)
+          Wants=network-online.target containerd.service
+          After=network-online.target containerd.service
+          [Service]
+          ExecStart=/usr/local/bin/kubelet
+          Restart=always
+          StartLimitInterval=0
+          RestartSec=10
+          [Install]
+          WantedBy=multi-user.target
+
+    - name: kubelet kubeadm drop-in
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/kubelet.service.d/10-kubeadm.conf
+        mode: "0644"
+        content: |
+          [Service]
+          Environment="KUBELET_KUBECONFIG_ARGS=--bootstrap-kubeconfig=/etc/kubernetes/bootstrap-kubelet.conf --kubeconfig=/etc/kubernetes/kubelet.conf"
+          Environment="KUBELET_CONFIG_ARGS=--config=/var/lib/kubelet/config.yaml"
+          EnvironmentFile=-/var/lib/kubelet/kubeadm-flags.env
+          EnvironmentFile=-/etc/default/kubelet
+          ExecStart=
+          ExecStart=/usr/local/bin/kubelet $KUBELET_KUBECONFIG_ARGS $KUBELET_CONFIG_ARGS $KUBELET_KUBEADM_ARGS $KUBELET_EXTRA_ARGS
+
+    - name: kubelet node IP
+      ansible.builtin.copy:
+        dest: /etc/default/kubelet
+        mode: "0644"
+        content: "KUBELET_EXTRA_ARGS=--node-ip={{ ip }}\n"
+
+    - name: BPF filesystem (Cilium) — own mount with shared propagation
+      ansible.builtin.shell: |
+        # systemd hosts already mount / shared (no-op there); containers/minimal hosts need it for Cilium host mounts
+        mount --make-rshared / 2>/dev/null || true
+        mountpoint -q /sys/fs/bpf || mount -t bpf bpffs /sys/fs/bpf
+        mount --make-shared /sys/fs/bpf
+        grep -q ' /sys/fs/bpf ' /etc/fstab || echo 'bpffs /sys/fs/bpf bpf defaults 0 0' >> /etc/fstab
+      changed_when: false
+      when: playce_cilium.chart_dir is defined
+
+    - name: Start containerd
+      ansible.builtin.systemd: {name: containerd, state: started, enabled: true, daemon_reload: true}
+    - name: Enable kubelet (kubeadm starts it)
+      ansible.builtin.systemd: {name: kubelet, enabled: true}
+
+    - name: Restart containerd when its config changed
+      ansible.builtin.systemd: {name: containerd, state: restarted}
+      when: playce_ctd_conf.changed or playce_ctd_hosts.changed
+
+    # Pods must not inherit a loopback resolver (systemd-resolved 127.0.0.53, container 127.0.0.11): CoreDNS would
+    # forward to itself (loop). Upstream DNS servers that are reachable from pods are kept; none → cluster DNS only.
+    - name: Resolver for kubelet / CoreDNS (no loopback nameservers)
+      ansible.builtin.shell: |
+        src=/run/systemd/resolve/resolv.conf; [ -s "$src" ] || src=/etc/resolv.conf
+        out=/etc/kubernetes/playce-resolv.conf
+        grep -E '^(search|options)' "$src" > $out || true
+        grep -E '^nameserver' "$src" | grep -vE 'nameserver[[:space:]]+(127\.|::1)' >> $out || true
+        grep -q '^nameserver' $out && echo upstream || echo none
+      register: playce_resolv
+      changed_when: false
+
+    - name: Has this node joined already?
+      ansible.builtin.stat: {path: /etc/kubernetes/kubelet.conf}
+      register: playce_joined
+
+- name: Playce Kube kubeadm — first control plane (init, join commands, kubeconfig)
+  hosts: kube_control_plane[0]
+  become: true
+  gather_facts: false
+  any_errors_fatal: true
+  vars:
+    api: "{{ playce_kubeadm_api }}"
+    converged: "{{ inventory_hostname in groups['kube_node'] }}"
+  tasks:
+    - name: helm (Cilium install)
+      ansible.builtin.unarchive: {src: "/var/lib/playce-dl/{{ playce_bin.helm | basename }}", dest: /var/lib/playce-dl, remote_src: true}
+      when: playce_bin.helm is defined
+    - name: helm binary
+      ansible.builtin.copy: {src: "/var/lib/playce-dl/linux-{{ playce_arch }}/helm", dest: /usr/local/bin/helm, mode: "0755", remote_src: true}
+      when: playce_bin.helm is defined
+
+    - name: kubeadm configuration
+      ansible.builtin.copy:
+        dest: /etc/kubernetes/playce-kubeadm.yaml
+        mode: "0600"
+        content: |
+          apiVersion: kubeadm.k8s.io/{{ api }}
+          kind: InitConfiguration
+          localAPIEndpoint:
+            advertiseAddress: "{{ ip }}"
+            bindPort: 6443
+          nodeRegistration:
+            name: "{{ inventory_hostname }}"
+            criSocket: unix:///run/containerd/containerd.sock
+          {% if converged %}
+            taints: []
+          {% endif %}
+          ---
+          apiVersion: kubeadm.k8s.io/{{ api }}
+          kind: ClusterConfiguration
+          clusterName: "{{ playce_cluster_name }}"
+          kubernetesVersion: "v{{ playce_kube_version }}"
+          controlPlaneEndpoint: "{{ playce_cp_host }}:{{ playce_cp_port }}"
+          imageRepository: registry.k8s.io
+          networking:
+            podSubnet: "{{ playce_pod_cidr }}"
+            serviceSubnet: "{{ playce_service_cidr }}"
+          dns:
+            imageRepository: "{{ playce_images.coredns_repo }}"
+            imageTag: "{{ playce_images.coredns_tag }}"
+          etcd:
+            local:
+              imageRepository: "{{ playce_images.etcd_repo }}"
+              imageTag: "{{ playce_images.etcd_tag }}"
+          apiServer:
+            certSANs: {{ ([playce_cp_host] + groups['kube_control_plane'] | map('extract', hostvars, 'ip') | list + groups['kube_control_plane']) | unique | to_json }}
+          ---
+          apiVersion: kubelet.config.k8s.io/v1beta1
+          kind: KubeletConfiguration
+          cgroupDriver: systemd
+          resolvConf: /etc/kubernetes/playce-resolv.conf
+          failSwapOn: {{ playce_fail_swap_on | default(true) | bool | lower }}
+          ---
+          apiVersion: kubeproxy.config.k8s.io/v1alpha1
+          kind: KubeProxyConfiguration
+          conntrack:
+            maxPerCore: 0      # nf_conntrack_max is tuned by node preparation (sysctl); kube-proxy leaves it
+
+    - name: Already initialised?
+      ansible.builtin.stat: {path: /etc/kubernetes/admin.conf}
+      register: playce_admin
+
+    - name: kubeadm init
+      ansible.builtin.command: >-
+        kubeadm init --config /etc/kubernetes/playce-kubeadm.yaml --upload-certs
+        {{ ('--ignore-preflight-errors=' + playce_preflight_ignore) if playce_preflight_ignore else '' }}
+      when: not playce_admin.stat.exists
+      register: playce_init
+
+    - name: Join command
+      ansible.builtin.command: kubeadm token create --ttl 2h --print-join-command
+      register: playce_join
+      changed_when: false
+
+    - name: Certificate key for additional control planes
+      ansible.builtin.shell: kubeadm init phase upload-certs --upload-certs --config /etc/kubernetes/playce-kubeadm.yaml | tail -1
+      register: playce_certkey
+      changed_when: false
+      when: groups['kube_control_plane'] | length > 1
+
+    - name: Remember join data
+      ansible.builtin.set_fact:
+        playce_join_cmd: "{{ playce_join.stdout | trim }}"
+        playce_cert_key: "{{ (playce_certkey.stdout | default('')) | trim }}"
+
+    - name: kubeconfig → Deploy Node (inventory artifacts)
+      ansible.builtin.fetch: {src: /etc/kubernetes/admin.conf, dest: "{{ playce_artifacts }}/admin.conf", flat: true}
+
+- name: Playce Kube kubeadm — additional control planes
+  hosts: kube_control_plane[1:]
+  become: true
+  gather_facts: false
+  serial: 1
+  any_errors_fatal: true
+  vars:
+    first: "{{ groups['kube_control_plane'][0] }}"
+  tasks:
+    - name: Join as control plane
+      ansible.builtin.command: >-
+        {{ hostvars[first].playce_join_cmd }} --control-plane --certificate-key {{ hostvars[first].playce_cert_key }}
+        --apiserver-advertise-address {{ ip }} --node-name {{ inventory_hostname }}
+        --cri-socket unix:///run/containerd/containerd.sock
+        {{ ('--ignore-preflight-errors=' + playce_preflight_ignore) if playce_preflight_ignore else '' }}
+      when: not playce_joined.stat.exists
+
+- name: Playce Kube kubeadm — workers
+  hosts: kube_node:!kube_control_plane
+  become: true
+  gather_facts: false
+  vars:
+    first: "{{ groups['kube_control_plane'][0] }}"
+  tasks:
+    - name: Join as worker
+      ansible.builtin.command: >-
+        {{ hostvars[first].playce_join_cmd }} --node-name {{ inventory_hostname }}
+        --cri-socket unix:///run/containerd/containerd.sock
+        {{ ('--ignore-preflight-errors=' + playce_preflight_ignore) if playce_preflight_ignore else '' }}
+      when: not playce_joined.stat.exists
+
+- name: Playce Kube kubeadm — CNI, labels, readiness
+  hosts: kube_control_plane[0]
+  become: true
+  gather_facts: false
+  environment:
+    KUBECONFIG: /etc/kubernetes/admin.conf
+  tasks:
+    - name: Converged control planes run workloads (no control-plane taint)
+      ansible.builtin.command: kubectl taint node {{ item }} node-role.kubernetes.io/control-plane:NoSchedule-
+      loop: "{{ groups['kube_control_plane'] | intersect(groups['kube_node']) }}"
+      failed_when: false
+      changed_when: false
+
+    - name: Node labels (node_labels in inventory)
+      ansible.builtin.shell: |
+        {% for h in groups['k8s_cluster'] %}{% for k in (hostvars[h].node_labels | default({})) %}
+        kubectl label node {{ h }} {{ k }}= --overwrite
+        {% endfor %}{% endfor %}
+        true
+      changed_when: false
+
+    - name: Cilium values
+      ansible.builtin.copy:
+        dest: /etc/kubernetes/playce-cilium-values.yaml
+        mode: "0644"
+        content: |
+          ipam:
+            mode: kubernetes
+          k8sServiceHost: "{{ playce_cp_host }}"
+          k8sServicePort: {{ playce_cp_port }}
+          image:
+            repository: "{{ playce_cilium.image_repo }}"
+            tag: "{{ playce_cilium.image_tag }}"
+            useDigest: false
+          operator:
+            replicas: {{ [groups['k8s_cluster'] | length, 2] | min }}
+            image:
+              override: "{{ playce_cilium.operator_image }}"
+          envoy:
+            image:
+              override: "{{ playce_cilium.envoy_image }}"
+          hubble:
+            relay: {enabled: false}
+            ui: {enabled: false}
+      when: playce_cilium.chart_dir is defined
+
+    - name: Cilium (bundled Helm chart, images from the Deploy Node registry)
+      ansible.builtin.command: >-
+        helm upgrade --install cilium {{ playce_cilium.chart_dir }} --namespace kube-system
+        -f /etc/kubernetes/playce-cilium-values.yaml
+      when: playce_cilium.chart_dir is defined
+
+    # Kubespray collects the all-cloud operator image (binary "cilium-operator"); the chart runs cilium-operator-generic
+    - name: Cilium operator command matches the bundled image
+      ansible.builtin.command: >-
+        kubectl -n kube-system patch deployment cilium-operator --type json
+        -p '[{"op":"replace","path":"/spec/template/spec/containers/0/command","value":["cilium-operator"]}]'
+      when: playce_cilium.chart_dir is defined and '-generic' not in playce_cilium.operator_image
+      changed_when: true
+
+    - name: Cilium ready
+      ansible.builtin.shell: |
+        kubectl -n kube-system rollout status daemonset/cilium --timeout=600s
+        kubectl -n kube-system rollout status deployment/cilium-operator --timeout=600s
+      when: playce_cilium.chart_dir is defined
+      changed_when: false
+
+    - name: CoreDNS without upstream DNS (air-gap) — cluster names only, no forward loop
+      ansible.builtin.shell: |
+        kubectl -n kube-system get configmap coredns -o yaml | sed '/forward \. \/etc\/resolv.conf/,/}/d' | kubectl apply -f -
+        kubectl -n kube-system rollout restart deployment/coredns
+      when: hostvars[inventory_hostname].playce_resolv.stdout == 'none'
+      changed_when: true
+
+    - name: Wait for all nodes Ready
+      ansible.builtin.command: kubectl wait --for=condition=Ready node --all --timeout=600s
+      changed_when: false
+
+    - name: Nodes
+      ansible.builtin.command: kubectl get nodes -o wide
+      register: playce_nodes
+      changed_when: false
+
+    - name: Result
+      ansible.builtin.debug: {msg: "{{ playce_nodes.stdout_lines }}"}

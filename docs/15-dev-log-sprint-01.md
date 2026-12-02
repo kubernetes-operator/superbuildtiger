@@ -196,3 +196,25 @@
 - **NTP**: Deploy Node 구성 단계에서 chrony를 노드용 NTP 서버로 설정(상위 NTP에 동기화되어 있으면 그 시간, 없으면 현재 시간 기준
   `local stratum 10`, 시간 확인·수동 입력·현장 NTP 주소 입력 가능), UDP 123 방화벽. 노드 준비 시 모든 노드 chrony → Deploy Node
   (기존 pool/server 주석 처리, `ntp.yml`), 클러스터 설치 후 다시 적용하고 노드별 소스 출력, `install.sh ntp <클러스터>`.
+
+## Sprint 03f — Builder 화면 재구성, kubeadm, 설치 확인·성능 시험, uninstall
+
+- **웹 화면 v0.9** (`mockups/playce-builder-v0.9.html`, `/` 기본 페이지; v0.8 화면은 `/mockups/playce-installer-mockup-v0.8.html`로 유지)
+  - 00 고객사 관리: 전체 요약(고객사·클러스터·Installer·Deploy Node), 고객사 추가(코드·이름·현장·첫 사업), 고객사별 클러스터(사업·연도 묶음).
+  - 01 설계·Installer 생성 통합: 13단계(12단계 설계 + Installer 생성). 작업 대상 바(고객사 ▸ 사업 ▸ 클러스터)는 설계 화면에만.
+  - 고객사 없음(코드 `STANDALONE`)으로 Installer만 구성 가능.
+  - 01 클러스터 이름(context = 클러스터 이름), 운영환경 제거, 구축연도 선택. 02 Kubernetes 버전 → 지원 Kubespray 릴리스 선택.
+  - 03 Deploy Node 여러 대(고객사별 추가·선택, 현장 입력 선택지). 04 노드 프로파일별 Deploy Node→CP→Worker 구성 그림, CP+Worker 통합 안내.
+  - 05 운영체제는 Kubespray 릴리스 README에서 (빌더가 받을 때 갱신). 06 물리 네트워크는 Kubernetes Network 1개 기본 + 선택 추가.
+  - 07 스토리지 NFS-CSI / Local (+ 검증용 Deploy Node NFS). 10 설치 확인 방법 안내. 12 최종 설계 그림·요약 → 확정 → Installer 생성.
+  - Installer 생성: 「Cluster 상세 정보 선입력」, 점검, 하단 생성 버튼, 진행률, 전체 생성 이력(`GET /v1/bundles`). Build Plan·제작 절차 패널 제거.
+- **비밀번호 정책 완화**: 8자 이상 · 문자 종류 2종 · 사용자명 금지 · 현재 비밀번호와 달라야 함. 기존 users 파일에 저장된 정책은
+  `superbuildtiger user policy --min-character-classes 2 --history 1`(운영자 실행)로 변경.
+- **Cilium kube_owner**: Kubespray 설정에 `kube_owner: root`.
+- **kubeadm 엔진**: 같은 Kubespray 오프라인 자산(바이너리·이미지)으로 Air-gap 설치. `kubeadm.yml`(containerd mirror → Deploy Node
+  레지스트리, init/join, 번들 차트 Cilium, operator 명령 보정, bpffs, kube-proxy conntrack, 루프백 resolver 제거·CoreDNS 업스트림 없음
+  처리), `kubeadm-reset.yml`. 컨테이너 기반 Air-gap 실검증(2노드, CP+Worker 통합).
+- **설치 확인·성능 시험**: `install.sh validate <클러스터>`/메뉴 6, 결과는 `<저장소>/reports/<클러스터>/<일시>/`(+`.tar.gz`).
+- **인스톨러 메뉴**: Deploy Node 구성 / 클러스터 구성 / 삭제 구분, Enter = 다음 단계 자동. Y/N·메뉴 문자 대소문자 무시,
+  노드 이름·IP Enter로 건너뛰기, 기존 클러스터 설정 파일 비교(덮어쓰기·유지·차이·편집), 같은 이름의 이전 클러스터 정보 가져오기,
+  `install.sh config`(파일 보기·편집·변경 반영·노드 추가), `install.sh uninstall cluster|deploy`, `unprepare.yml`.

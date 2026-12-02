@@ -121,3 +121,12 @@ Future statuses: `DRAFT, VALIDATING, BLOCKED, RESOLVING, FETCHING, VERIFYING, PA
 Future `POST /v1/runs` must specify an immutable verified bundle ID, cluster ID, expected kubeconfig context, approval ID and operation. Runner verifies requested target independently at the Bastion/CP1 and fails closed on mismatches.
 
 A single API token must not grant access across customers. Bastion share eligibility requires both Customer ID and Site/authorized tenancy check.
+
+## Sprint 03f additions
+
+- `GET /v1/bundles` — every installer bundle the caller may see (all customers/clusters, newest first; `customer_name`, BUILDING jobs first).
+- `GET /v1/catalog/engine-releases/kubespray` — each line adds `supported_os` (from the release README in the asset store, else the catalog
+  default), `supported_os_source`, `asset_kubernetes_versions` (Kubernetes versions already packaged for air-gap).
+- `GET /v1/workspace/mockup-v0.8` — customers add `siteId`, `projects[]`, `bundles`; bastions add `siteId`.
+- Bundle readiness: `engine: kubeadm` is supported (air-gap only, Cilium only; `KUBEADM_MODE`, `KUBEADM_CNI`, `KUBEADM_ASSETS`).
+  Kubeadm bundles use the Kubespray release catalog and asset sets; `bundle.json` clusters carry `engine` and a `kubeadm` block.

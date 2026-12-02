@@ -215,7 +215,12 @@ class TestHttpApi(ApiCase):
         html = r.read().decode("utf-8")
         c.close()
         self.assertEqual(r.status, 200)
-        self.assertIn("v9-api-panel", html)
+        self.assertIn("window.PlayceBuilder", html)                       # v0.9 builder is the default page
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        c.request("GET", "/mockups/playce-installer-mockup-v0.8.html")    # v0.8 baseline still served
+        r = c.getresponse()
+        self.assertIn("v9-api-panel", r.read().decode("utf-8"))
+        c.close()
 
 
 class TestBindAndLiveOperations(unittest.TestCase):
@@ -263,6 +268,25 @@ class TestBindAndLiveOperations(unittest.TestCase):
         from superbuildtiger.cli import main
         self.assertEqual(main(["install"]), 5)
         self.assertEqual(main(["upgrade"]), 5)
+
+
+class TestBuilderUiStatic(unittest.TestCase):
+    html = (ROOT / "mockups/playce-builder-v0.9.html").read_text(encoding="utf-8")
+
+    def test_no_remote_endpoints_or_browser_credential_storage(self):
+        script = self.html.split("<script>", 1)[1]
+        self.assertNotRegex(script, r"https?://(?!127\.0\.0\.1|www\.w3\.org/2000/svg)[a-z]")   # SVG namespace is not a request
+        self.assertNotRegex(script, r"(localStorage|sessionStorage|document\.cookie)")
+
+    def test_requested_screens_present(self):
+        for marker in ("고객사 관리", "고객사 추가", "고객사 없음", "Cluster 상세 정보 선입력", "Installer 생성 이력 (전체)",
+                       "클러스터 이름", "kubeconfig context 이름", "구축연도", "Kubernetes Network", "NFS-CSI",
+                       "설치 확인·성능 시험 방법", "/v1/bundles", "Deploy Node 추가", "topoSVG", "linesFor"):
+            with self.subTest(marker=marker):
+                self.assertIn(marker, self.html)
+        for gone in ("로컬 Build Plan API", "Installer 제작 절차", "운영환경", "클러스터 ID"):
+            with self.subTest(gone=gone):
+                self.assertNotIn(gone, self.html)
 
 
 class TestUiBridgeStatic(unittest.TestCase):

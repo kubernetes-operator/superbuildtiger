@@ -72,6 +72,45 @@ _KUBE = re.compile(r"^v?\d+\.\d+\.\d+$")
 _CIDR_KEYS = (("pod_cidr", "kube_pods_subnet"), ("service_cidr", "kube_service_addresses"))
 
 
+ENGINES = {"kubespray": "엔진 Kubespray",
+           "kubeadm": "엔진 kubeadm (바이너리·이미지는 같은 Kubespray 오프라인 자산 사용)"}
+
+
+def kubeadm_block(manifest: dict, kube: str, arch: str) -> tuple[dict, list[str]]:
+    """What the kubeadm playbook needs, taken from a Kubespray asset set (offline files + images)."""
+    files = manifest.get("offline_files") or []
+    images = manifest.get("images") or []
+
+    def f(rx):
+        u = next((x for x in files if re.search(rx, x)), None)
+        return {"path": re.sub(r"^https?://", "", u), "url": u} if u else None
+
+    def img(rx):
+        return next((x for x in images if re.search(rx, x)), None)
+    kv = norm_kube(kube)
+    bins = {"kubeadm": f(rf"/v{re.escape(kv)}/bin/linux/{arch}/kubeadm$"), "kubelet": f(rf"/v{re.escape(kv)}/bin/linux/{arch}/kubelet$"),
+            "kubectl": f(rf"/v{re.escape(kv)}/bin/linux/{arch}/kubectl$"),
+            "containerd": f(rf"/containerd-[0-9.]+-linux-{arch}\.tar\.gz$"), "runc": f(rf"/runc\.{arch}$"),
+            "cni": f(rf"cni-plugins-linux-{arch}-v[0-9.]+\.tgz$"), "crictl": f(rf"crictl-v[0-9.]+-linux-{arch}\.tar\.gz$"),
+            "helm": f(rf"helm-v[0-9.]+-linux-{arch}\.tar\.gz$")}
+    pause, coredns, etcd = img(r"/pause:"), img(r"/coredns:"), img(r"/etcd:")
+    cil, op, envoy = img(r"/cilium/cilium:"), img(r"/cilium/operator(-generic)?:"), img(r"/cilium/cilium-envoy:")
+    chart = next((ch for ch in manifest.get("charts") or [] if ch["name"] == "cilium"), None)
+    miss = [k for k, v in bins.items() if not v] + [n for n, v in (("pause", pause), ("coredns", coredns), ("etcd", etcd),
+                                                                ("cilium", cil), ("cilium-operator", op), ("cilium chart", chart)) if not v]
+    cmaj = re.search(r"containerd-(\d+)\.", (bins["containerd"] or {}).get("path", ""))
+    block = {
+        "binaries": {k: v for k, v in bins.items() if v}, "containerd_major": int(cmaj.group(1)) if cmaj else 2,
+        "images": {"pause": pause, "coredns_repo": coredns.rsplit("/", 1)[0] if coredns else None,
+                   "coredns_tag": coredns.rsplit(":", 1)[1] if coredns else None,
+                   "etcd_repo": etcd.rsplit("/", 1)[0] if etcd else None, "etcd_tag": etcd.rsplit(":", 1)[1] if etcd else None},
+        "cilium": {"chart_dir": f"{CHART_DIR}/cilium-{chart['version']}/cilium", "image_repo": cil.rsplit(":", 1)[0],
+                   "image_tag": cil.rsplit(":", 1)[1], "operator_image": op, "envoy_image": envoy} if chart and cil and op else {},
+        "mirrors": ["docker.io", "registry.k8s.io", "quay.io", "ghcr.io"],
+    }
+    return block, miss
+
+
 # ----------------------------------------------------------------------------- helpers
 def is_ip(v: str) -> bool:
     try:
@@ -224,9 +263,14 @@ def check_readiness(spec: dict, design: dict, *, confirmed: bool, release_line: 
     r = Readiness(mode=mode)
     r.add("MODE", mode in ("airgap", "online"), f"설치 방식: {mode}" if mode in ("airgap", "online") else f"알 수 없는 설치 방식 {mode!r}")
     r.add("STEP12_CONFIRMED", confirmed, "12단계 설계 확정" if confirmed else "12단계 설계를 먼저 확정하세요")
-    engine = c.get("engine")
-    r.add("ENGINE_SUPPORTED", engine == "kubespray",
-          "엔진 Kubespray" if engine == "kubespray" else f"{engine}: 설치 번들은 현재 Kubespray만 지원 (kubeadm·CAPI 후속)")
+    engine = c.get("engine") or "kubespray"
+    r.add("ENGINE_SUPPORTED", engine in ENGINES,
+          ENGINES.get(engine) or f"{engine}: 설치 번들은 Kubespray·kubeadm 지원 (Cluster API는 후속)")
+    if engine == "kubeadm":
+        r.add("KUBEADM_MODE", mode == "airgap", "kubeadm: Air-gap 번들 (Deploy Node 저장소·레지스트리 사용)" if mode == "airgap"
+              else "kubeadm 번들은 현재 Air-gap 방식만 지원합니다 (설치 방식을 Air-gap으로 선택)")
+        r.add("KUBEADM_CNI", (c.get("cni") or "").lower() == "cilium", "kubeadm CNI: Cilium (번들 Helm 차트)"
+              if (c.get("cni") or "").lower() == "cilium" else "kubeadm 번들의 CNI는 Cilium만 지원합니다")
 
     # release
     tag = release_line["tag"] if release_line else None
@@ -312,6 +356,8 @@ def check_readiness(spec: dict, design: dict, *, confirmed: bool, release_line: 
     if c.get("api_endpoint"):
         r.add("API_ENDPOINT", is_host(api_host or ""), f"외부 API LB {api_host}:{api_port} (LB는 현장에서 사전 구성 필요)"
               if is_host(api_host or "") else f"API 주소 {c.get('api_endpoint')!r} 형식 오류")
+    elif len(cps) > 1 and engine == "kubeadm":
+        r.add("API_ENDPOINT", True, "외부 VIP/LB 미지정: kubeadm은 첫 Control Plane 주소를 API 주소로 사용합니다 (그 노드 장애 시 API 접근 불가 · HA는 VIP/LB 지정 권장)", "warning")
     elif len(cps) > 1:
         r.add("API_ENDPOINT", True, "외부 VIP 미지정: Kubespray 내장 localhost LB 사용 (노드별 nginx)", "warning")
 
@@ -335,6 +381,10 @@ def check_readiness(spec: dict, design: dict, *, confirmed: bool, release_line: 
                 r.add("OFFLINE_ASSETS", s.verified,
                       f"오프라인 자산 {len(s.files())}개 · SHA-256 검증 완료" if s.verified
                       else "오프라인 자산 검증 실패: " + "; ".join(s.problems))
+                if engine == "kubeadm":
+                    kb, miss = kubeadm_block(s.manifest, r.kubernetes_version, arch)
+                    r.add("KUBEADM_ASSETS", not miss, "kubeadm 바이너리·이미지: 오프라인 자산에 모두 있음" if not miss
+                          else "kubeadm에 필요한 항목이 오프라인 자산에 없습니다: " + ", ".join(miss))
         okey = os_key_for(c.get("os"), c.get("os_release"))
         r.os_key = okey
         if not okey:
@@ -403,6 +453,9 @@ def render_k8s_cluster(spec: dict, tag: str, kube_version: str | None, set_versi
     if set_version and kube_version:
         out["kube_version"] = kube_version_value(tag, kube_version)
     out["kube_network_plugin"] = CNI_MAP[(c.get("cni") or "").lower()]
+    if out["kube_network_plugin"] == "cilium":
+        # Cilium agent writes CNI config/binaries as root; Kubespray's default kube_owner=kube breaks /opt/cni/bin ownership
+        out["kube_owner"] = "root"
     for key, var in _CIDR_KEYS:
         if c.get(key):
             out[var] = c[key]
@@ -547,7 +600,7 @@ def check_bundle(items: list[ClusterInput], mode: str, bastion_os: str | None, a
 def render_readme(manifest: dict) -> str:
     from string import Template
     clusters = "\n".join(
-        f"| {c['name']} | Kubespray {c['engine_release']} | K8s {c.get('kube_version') or '기본'} | {c.get('os_key') or '-'} | "
+        f"| {c['name']} | {'kubeadm (자산 Kubespray ' + c['engine_release'] + ')' if c.get('engine') == 'kubeadm' else 'Kubespray ' + c['engine_release']} | K8s {c.get('kube_version') or '기본'} | {c.get('os_key') or '-'} | "
         f"{len(c['nodes'])} ({', '.join((n['name'] or '현장입력') + ' ' + (n['ip'] or '현장입력') for n in c['nodes'])}) |"
         for c in manifest["clusters"])
     warns = "\n".join(f"- [{w['cluster']}] {w['message']}" for w in manifest["warnings"]) or "- 없음"
@@ -655,8 +708,11 @@ def build_bundle(*, bundle_id: str, items: list[ClusterInput], mode: str, bastio
             if rd.os_repo:
                 add_os_repo(rd.os_repo)
         inv = inventory_of(it.design)
+        engine = c.get("engine") or "kubespray"
+        kubeadm = kubeadm_block(rd.asset_set.manifest, kube, c.get("arch") or "amd64")[0] \
+            if engine == "kubeadm" and rd.asset_set is not None else None
         clusters.append({
-            "name": name, "cluster_id": c["id"], "spec_revision": it.revision, "engine": "kubespray",
+            "name": name, "cluster_id": c["id"], "spec_revision": it.revision, "engine": engine, "kubeadm": kubeadm,
             "engine_release": tag, "commit": line["commit"], "runner_image": runner, "kube_version": kube,
             "arch": c.get("arch") or "amd64", "os_key": rd.os_key or os_key_for(c.get("os"), c.get("os_release")),
             "cni": c.get("cni"), "api_endpoint": c.get("api_endpoint"), "ssh_user": inv["ssh_user"],

@@ -27,7 +27,7 @@ _HIERARCHY = {
 _KNOWN_UI = {
     "environment", "provider", "management", "runner", "profile", "cpCpu", "cpMem",
     "workerCpu", "workerMem", "nic", "nfsServer", "pvcSize", "networkIsolation", "tuning", "apiTiming",
-    "gatewayTiming", "bastionUsage",
+    "gatewayTiming", "bastionUsage", "nfsPath",
 }
 
 _SECRET_KEY = re.compile(
@@ -140,7 +140,8 @@ def from_mockup_v08(spec: dict) -> tuple[dict, list[str]]:
         "os_release": os_release,
         "arch": spec.get("arch") or "",
         "kubernetes_version": spec.get("kubernetesVersion") or "",
-        "engine_release": spec.get("kubesprayVersion") if spec.get("engine", "kubespray") == "kubespray" else None,
+        # kubeadm bundles are built from a Kubespray asset set too, so the release line applies to both
+        "engine_release": spec.get("kubesprayVersion") if spec.get("engine", "kubespray") in ("kubespray", "kubeadm") else None,
         "api_endpoint": None if _blank(spec.get("apiEndpoint")) else spec["apiEndpoint"],
         "gateway_endpoint": None if _blank(spec.get("gatewayAddress")) else spec["gatewayAddress"],
         "cni": spec.get("cni") or None,

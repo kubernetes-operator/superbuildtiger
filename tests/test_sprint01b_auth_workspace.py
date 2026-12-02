@@ -59,6 +59,7 @@ class TestPasswordPolicyAndFile(unittest.TestCase):
         self.assertTrue(check_password_policy("alice", "shrt1A!", {}))   # 7 chars: too short
         self.assertFalse(check_password_policy("alice", "Abcd123!", {}))  # 8 chars, 4 classes: ok
         self.assertTrue(check_password_policy("alice", "alllowercaseletters", {}))
+        self.assertFalse(check_password_policy("alice", "qwertyui52", {}))   # letters + digits, 10 chars: ok
         self.assertTrue(check_password_policy("alice", "Xalice-Strong-99", {}))
         self.assertFalse(check_password_policy("alice", strong_pw(), {}))
 
@@ -80,6 +81,9 @@ class TestPasswordPolicyAndFile(unittest.TestCase):
         with self.assertRaises(PolicyError):
             uf.set_password("alice", pw)  # reuse refused
         uf.set_password("alice", strong_pw())
+        self.assertEqual(uf.set_policy(min_character_classes=3, history=5)["min_character_classes"], 3)
+        with self.assertRaises(PolicyError):
+            uf.set_policy(min_length=6)
         os.chmod(uf.path, 0o644)
         with self.assertRaises(PermissionError):
             UsersFile(uf.path).load()
@@ -240,8 +244,10 @@ class TestHttpLogin(unittest.TestCase):
         self.assertEqual(self.call("GET", "/v1/auth/session", cookie=other)[0], 401)       # other sessions ended
         self.assertEqual(self.call("POST", "/v1/auth/login", {"username": "alice", "password": self.pw})[0], 401)
         self.assertEqual(self.call("POST", "/v1/auth/login", {"username": "alice", "password": "Brand-New-9x!"})[0], 200)
-        st, body, _ = self.call("POST", "/v1/auth/password", {"current_password": "Brand-New-9x!", "new_password": self.pw}, cookie=cookie)
-        self.assertEqual(st, 400)                                                          # history: no reuse
+        st, body, _ = self.call("POST", "/v1/auth/password", {"current_password": "Brand-New-9x!", "new_password": "Brand-New-9x!"}, cookie=cookie)
+        self.assertEqual(st, 400)                                                          # must differ from the current one
+        st, body, _ = self.call("POST", "/v1/auth/password", {"current_password": "Brand-New-9x!", "new_password": "qwertyui52"}, cookie=cookie)
+        self.assertEqual(st, 200, body)                                                    # 8+ chars, letters + digits is enough
         self.assertFalse(any("Brand-New-9x!" in str(tuple(r)) for r in self.conn.execute("SELECT * FROM audit_events")))
 
     def test_expired_password_can_be_changed_without_session(self):

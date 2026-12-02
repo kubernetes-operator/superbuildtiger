@@ -28,7 +28,7 @@ const api = (method, path, body) => page.evaluate(async ([m, p, b]) => {
 const syncIdle = async () => { await page.waitForTimeout(1500); await page.evaluate(() => window.PlayceV09.syncNow()); };
 
 // 1. Login gate
-await page.goto(base + '/', { waitUntil: 'load' });
+await page.goto(base + '/mockups/playce-installer-mockup-v0.8.html', { waitUntil: 'load' });
 await page.waitForSelector('#v9-login-form', { timeout: 5000 });
 assert((await api('GET', '/v1/customers')).status === 401, 'API requires login');
 await page.fill('#v9-login-user', USER);

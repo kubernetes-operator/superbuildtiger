@@ -26,7 +26,7 @@ from .store import ApiError, Invalid, NotFound, Store
 LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
 MAX_BODY = 1_000_000
 MOCKUP_DIR = Path(__file__).resolve().parents[2] / "mockups"
-MOCKUP_FILE = "playce-installer-mockup-v0.8.html"
+MOCKUP_FILE = "playce-builder-v0.9.html"   # v0.8 mockup stays at /mockups/playce-installer-mockup-v0.8.html
 
 
 def _forbidden(msg):
@@ -113,7 +113,7 @@ def openapi_document() -> dict:
             "/v1/builder/jobs/{jobId}/cancel": {"post": op("Cancel running build job (admin)", "builder")},
             "/v1/clusters/{clusterId}/bundle-readiness": {"get": op("Installable bundle readiness checks (?mode=airgap|online)", "bundles")},
             "/v1/clusters/{clusterId}/bundles": {"get": op("Bundles generated for cluster", "bundles")},
-            "/v1/bundles": {"post": op("Generate installable Kubespray bundle (409 BUNDLE_NOT_READY with failing checks; async=true → 202 BUILDING, poll GET for percent/stage)", "bundles", "BundleCreate", "201")},
+            "/v1/bundles": {"get": op("All bundles the caller may see (every customer/cluster, newest first)", "bundles"), "post": op("Generate installable Kubespray bundle (409 BUNDLE_NOT_READY with failing checks; async=true → 202 BUILDING, poll GET for percent/stage)", "bundles", "BundleCreate", "201")},
             "/v1/bundles/{bundleId}": {"get": op("Bundle state, sha256, server path", "bundles")},
             "/v1/bundles/{bundleId}/download": {"get": op("Download bundle archive (tar / tar.gz)", "bundles")},
             "/v1/bundles/{bundleId}/readme": {"get": op("Installer manual (README.md) kept on the build site", "bundles")},
@@ -349,7 +349,23 @@ class ApiHandler(BaseHTTPRequestHandler):
         cat = self.releases.get(engine)
         if cat is None:
             raise NotFound("no release catalog for engine")
-        return self._send(200, cat.as_dict())
+        out = cat.as_dict()
+        if engine == "kubespray":
+            # OS choices follow each release's own README (recorded when the builder fetched it); local asset sets
+            # tell the UI which Kubernetes versions are already packaged for air-gap.
+            from .osinfo import supported_os_for_release
+            root = getattr(self.store.assets, "root", None)
+            default = (cat.data.get("supported_os_default") or {}).get("items") or []
+            have: dict[str, set] = {}
+            for s in (self.store.assets.list_sets(verify=False) if root else []):
+                if s.engine == "kubespray":
+                    have.setdefault(s.release, set()).add(s.kubernetes_version)
+            for line in out["lines"]:
+                local = supported_os_for_release(root, line["tag"])
+                line["supported_os"] = local or default
+                line["supported_os_source"] = "release README (asset store)" if local else "catalog default"
+                line["asset_kubernetes_versions"] = sorted(have.get(line["tag"], ()))
+        return self._send(200, out)
 
     @route("GET", r"/openapi.json", public=True)
     def openapi(self, p, body):
@@ -543,6 +559,10 @@ class ApiHandler(BaseHTTPRequestHandler):
     def list_bundles(self, p, body, cid):
         return self._send(200, {"items": self.store.list_bundles(p, cid)})
 
+    @route("GET", r"/v1/bundles")
+    def list_all_bundles(self, p, body):
+        return self._send(200, {"items": self.store.list_all_bundles(p)})
+
     @route("POST", r"/v1/bundles")
     def create_bundle(self, p, body):
         b = self.store.create_bundle(p, body)
@@ -607,7 +627,7 @@ def serve(db_path: str, users_file: str, host: str = "127.0.0.1", port: int = 87
                          builder=BuilderService(assets_dir, Path(bundles_dir).parent / "build-logs", enabled=builder))
     real_port = server.server_address[1]
     print(f"SuperBuildTiger local API (plan + installable bundles; never executes installs): http://{host}:{real_port}/healthz", flush=True)
-    print(f"Installer UI (v0.8 mockup + API bridge): http://{host}:{real_port}/{MOCKUP_FILE}", flush=True)
+    print(f"Installer Builder UI: http://{host}:{real_port}/{MOCKUP_FILE}", flush=True)
     print(f"Database: {db_path} (planning metadata only; no secrets; NOT encrypted)", flush=True)
     print(f"Login: password file {users_file}", flush=True)
     print(f"Offline assets: {assets_dir} · Bundles: {bundles_dir} · Builder (internet downloads): {'ENABLED' if builder else 'disabled'}", flush=True)

@@ -33,9 +33,9 @@ USERS_SCHEMA = "playce.superbuildtiger.users/v1"
 
 DEFAULT_POLICY = {
     "min_length": 8,
-    "min_character_classes": 3,      # of: lower, upper, digit, symbol
+    "min_character_classes": 2,      # of: lower, upper, digit, symbol (e.g. letters + digits)
     "max_age_days": 90,              # 0 disables expiry
-    "history": 5,                    # reject reuse of the last N passwords
+    "history": 1,                    # reject reuse of the last N passwords (1 = must differ from the current one)
     "lockout_threshold": 5,          # consecutive failures
     "lockout_minutes": 15,
     "session_idle_minutes": 30,
@@ -108,7 +108,7 @@ def check_password_policy(username: str, password: str, policy: dict) -> list[st
         problems.append(f"use at least {p['min_character_classes']} of lowercase/uppercase/digit/symbol")
     if username and username.lower() in password.lower():
         problems.append("password must not contain the username")
-    if len(set(password)) < 5:
+    if len(set(password)) < 4:
         problems.append("too few distinct characters")
     return problems
 
@@ -206,6 +206,30 @@ class UsersFile:
         user["password_hash"] = hash_password(password, data["policy"]["pbkdf2_iterations"])
         user["password_changed_at"] = _now_iso()
         self.save(data)
+
+    POLICY_KEYS = ("min_length", "min_character_classes", "max_age_days", "history")
+
+    def set_policy(self, **changes) -> dict:
+        """Change password-policy values in an existing users file (operator CLI). min_length stays >= 8."""
+        data = self.load()
+        problems = []
+        for k, v in changes.items():
+            if v is None:
+                continue
+            if k not in self.POLICY_KEYS or not isinstance(v, int) or v < 0:
+                problems.append(f"{k}: invalid")
+            elif k == "min_length" and v < 8:
+                problems.append("min_length: at least 8")
+            elif k == "min_character_classes" and not 1 <= v <= 4:
+                problems.append("min_character_classes: 1-4")
+            elif k == "history" and v < 1:
+                problems.append("history: at least 1")
+            else:
+                data["policy"][k] = v
+        if problems:
+            raise PolicyError(problems)
+        self.save(data)
+        return {k: data["policy"][k] for k in self.POLICY_KEYS}
 
     def set_disabled(self, username: str, disabled: bool) -> None:
         data = self.load()

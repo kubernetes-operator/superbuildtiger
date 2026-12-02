@@ -12,11 +12,295 @@
   "playce_verified": false,
   "notice": "Upstream metadata only. Not Playce-verified; kubernetes_* values come from the tag's kubelet_checksums (amd64) and must be re-verified when assets are resolved.",
   "lines": [
-    {"line": "2.32", "tag": "v2.32.0", "commit": "9751ea6f63244e433a7a6263d9ecf381e57bb8e9", "published": "2026-09-22", "kubernetes_default": "v1.36.4", "kubernetes_minors": ["1.34", "1.35", "1.36"]},
-    {"line": "2.31", "tag": "v2.31.0", "commit": "1c9add48975060f45396b34d8e022c30d7f80dab", "published": "2026-04-25", "kubernetes_default": "v1.35.4", "kubernetes_minors": ["1.33", "1.34", "1.35"]},
-    {"line": "2.30", "tag": "v2.30.0", "commit": "f4ccdb5e72395eaf9f3444056ebd1a6625ddb89a", "published": "2026-01-29", "kubernetes_default": "v1.34.3", "kubernetes_minors": ["1.32", "1.33", "1.34"]},
-    {"line": "2.29", "tag": "v2.29.1", "commit": "0c6a29553f90c55cba5e0e359470321dc7cf7d29", "published": "2025-12-11", "kubernetes_default": "v1.33.7", "kubernetes_minors": ["1.31", "1.32", "1.33"]},
-    {"line": "2.28", "tag": "v2.28.1", "commit": "a20891ab67136f8c92ccad3fad9ad11fc71363d0", "published": "2025-08-26", "kubernetes_default": "v1.32.8", "kubernetes_minors": ["1.30", "1.31", "1.32"]},
-    {"line": "2.27", "tag": "v2.27.1", "commit": "45140b558266014296ddc6075b0518662a4d4cbe", "published": "2025-07-28", "kubernetes_default": "v1.31.9", "kubernetes_minors": null}
-  ]
+    {
+      "line": "2.32",
+      "tag": "v2.32.0",
+      "commit": "9751ea6f63244e433a7a6263d9ecf381e57bb8e9",
+      "published": "2026-09-22",
+      "kubernetes_default": "v1.36.4",
+      "kubernetes_minors": [
+        "1.34",
+        "1.35",
+        "1.36"
+      ]
+    },
+    {
+      "line": "2.31",
+      "tag": "v2.31.0",
+      "commit": "1c9add48975060f45396b34d8e022c30d7f80dab",
+      "published": "2026-04-25",
+      "kubernetes_default": "v1.35.4",
+      "kubernetes_minors": [
+        "1.33",
+        "1.34",
+        "1.35"
+      ]
+    },
+    {
+      "line": "2.30",
+      "tag": "v2.30.0",
+      "commit": "f4ccdb5e72395eaf9f3444056ebd1a6625ddb89a",
+      "published": "2026-01-29",
+      "kubernetes_default": "v1.34.3",
+      "kubernetes_minors": [
+        "1.32",
+        "1.33",
+        "1.34"
+      ]
+    },
+    {
+      "line": "2.29",
+      "tag": "v2.29.1",
+      "commit": "0c6a29553f90c55cba5e0e359470321dc7cf7d29",
+      "published": "2025-12-11",
+      "kubernetes_default": "v1.33.7",
+      "kubernetes_minors": [
+        "1.31",
+        "1.32",
+        "1.33"
+      ]
+    },
+    {
+      "line": "2.28",
+      "tag": "v2.28.1",
+      "commit": "a20891ab67136f8c92ccad3fad9ad11fc71363d0",
+      "published": "2025-08-26",
+      "kubernetes_default": "v1.32.8",
+      "kubernetes_minors": [
+        "1.30",
+        "1.31",
+        "1.32"
+      ]
+    },
+    {
+      "line": "2.27",
+      "tag": "v2.27.1",
+      "commit": "45140b558266014296ddc6075b0518662a4d4cbe",
+      "published": "2025-07-28",
+      "kubernetes_default": "v1.31.9",
+      "kubernetes_minors": null
+    }
+  ],
+  "supported_os_default": {
+    "from_release": "v2.31.0",
+    "note": "README 'Supported Linux Distributions' of the release named here; used for releases without a local asset set",
+    "items": [
+      {
+        "name": "Flatcar Container Linux by Kinvolk",
+        "release": "",
+        "label": "Flatcar Container Linux by Kinvolk",
+        "experimental": false,
+        "note": "",
+        "offline_repo": null
+      },
+      {
+        "name": "Debian",
+        "release": "12",
+        "label": "Debian 12",
+        "experimental": false,
+        "note": "",
+        "offline_repo": "debian-12"
+      },
+      {
+        "name": "Debian",
+        "release": "11",
+        "label": "Debian 11",
+        "experimental": false,
+        "note": "",
+        "offline_repo": null
+      },
+      {
+        "name": "Debian",
+        "release": "13",
+        "label": "Debian 13",
+        "experimental": false,
+        "note": "",
+        "offline_repo": "debian-13"
+      },
+      {
+        "name": "Ubuntu",
+        "release": "22.04",
+        "label": "Ubuntu 22.04",
+        "experimental": false,
+        "note": "",
+        "offline_repo": "ubuntu-22.04"
+      },
+      {
+        "name": "Ubuntu",
+        "release": "24.04",
+        "label": "Ubuntu 24.04",
+        "experimental": false,
+        "note": "",
+        "offline_repo": "ubuntu-24.04"
+      },
+      {
+        "name": "CentOS Stream",
+        "release": "9",
+        "label": "CentOS Stream 9",
+        "experimental": false,
+        "note": "",
+        "offline_repo": "el9"
+      },
+      {
+        "name": "CentOS Stream",
+        "release": "10",
+        "label": "CentOS Stream 10",
+        "experimental": false,
+        "note": "",
+        "offline_repo": "el10"
+      },
+      {
+        "name": "RHEL",
+        "release": "9",
+        "label": "RHEL 9",
+        "experimental": false,
+        "note": "",
+        "offline_repo": "el9"
+      },
+      {
+        "name": "RHEL",
+        "release": "10",
+        "label": "RHEL 10",
+        "experimental": false,
+        "note": "",
+        "offline_repo": "el10"
+      },
+      {
+        "name": "Fedora",
+        "release": "39",
+        "label": "Fedora 39",
+        "experimental": false,
+        "note": "",
+        "offline_repo": null
+      },
+      {
+        "name": "Fedora",
+        "release": "40",
+        "label": "Fedora 40",
+        "experimental": false,
+        "note": "",
+        "offline_repo": null
+      },
+      {
+        "name": "Fedora",
+        "release": "41",
+        "label": "Fedora 41",
+        "experimental": false,
+        "note": "",
+        "offline_repo": null
+      },
+      {
+        "name": "Fedora",
+        "release": "42",
+        "label": "Fedora 42",
+        "experimental": false,
+        "note": "",
+        "offline_repo": null
+      },
+      {
+        "name": "Fedora CoreOS",
+        "release": "",
+        "label": "Fedora CoreOS",
+        "experimental": false,
+        "note": "see fcos Note",
+        "offline_repo": null
+      },
+      {
+        "name": "openSUSE",
+        "release": "Leap 15.x",
+        "label": "openSUSE Leap 15.x",
+        "experimental": false,
+        "note": "",
+        "offline_repo": null
+      },
+      {
+        "name": "openSUSE",
+        "release": "Tumbleweed",
+        "label": "openSUSE Tumbleweed",
+        "experimental": false,
+        "note": "",
+        "offline_repo": null
+      },
+      {
+        "name": "Oracle Linux",
+        "release": "9",
+        "label": "Oracle Linux 9",
+        "experimental": false,
+        "note": "",
+        "offline_repo": "el9"
+      },
+      {
+        "name": "Oracle Linux",
+        "release": "10",
+        "label": "Oracle Linux 10",
+        "experimental": false,
+        "note": "",
+        "offline_repo": "el10"
+      },
+      {
+        "name": "Alma Linux",
+        "release": "9",
+        "label": "Alma Linux 9",
+        "experimental": false,
+        "note": "",
+        "offline_repo": "el9"
+      },
+      {
+        "name": "Alma Linux",
+        "release": "10",
+        "label": "Alma Linux 10",
+        "experimental": false,
+        "note": "",
+        "offline_repo": "el10"
+      },
+      {
+        "name": "Rocky Linux",
+        "release": "9",
+        "label": "Rocky Linux 9",
+        "experimental": false,
+        "note": "experimental in 10: see Rocky Linux 10 notes",
+        "offline_repo": "el9"
+      },
+      {
+        "name": "Rocky Linux",
+        "release": "10",
+        "label": "Rocky Linux 10",
+        "experimental": true,
+        "note": "experimental in 10: see Rocky Linux 10 notes",
+        "offline_repo": "el10"
+      },
+      {
+        "name": "Kylin Linux Advanced Server V10",
+        "release": "",
+        "label": "Kylin Linux Advanced Server V10",
+        "experimental": true,
+        "note": "experimental: see kylin linux notes",
+        "offline_repo": null
+      },
+      {
+        "name": "Amazon Linux 2",
+        "release": "",
+        "label": "Amazon Linux 2",
+        "experimental": true,
+        "note": "experimental: see amazon linux notes",
+        "offline_repo": null
+      },
+      {
+        "name": "UOS Linux",
+        "release": "",
+        "label": "UOS Linux",
+        "experimental": true,
+        "note": "experimental: see uos linux notes",
+        "offline_repo": null
+      },
+      {
+        "name": "openEuler",
+        "release": "",
+        "label": "openEuler",
+        "experimental": true,
+        "note": "experimental: see openEuler notes",
+        "offline_repo": null
+      }
+    ]
+  }
 }
