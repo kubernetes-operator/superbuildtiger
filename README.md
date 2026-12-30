@@ -102,3 +102,9 @@ PYTHONPATH=src python3 -m superbuildtiger.cli serve --port 8765 --db out/superbu
 - Kubespray offline: https://github.com/kubernetes-sigs/kubespray/blob/master/docs/operations/offline-environment.md
 - Kubernetes certificates: https://kubernetes.io/docs/tasks/administer-cluster/kubeadm/kubeadm-certs/
 - Cluster API Book: https://cluster-api.sigs.k8s.io/
+
+## 개발 규칙
+
+- 프로젝트 규칙(불변조건): [AGENTS.md](AGENTS.md)
+- 현재 상태·다음 작업: [docs/STATUS.md](docs/STATUS.md)
+- /ai 공통 규칙: `/ai/CLAUDE.md`

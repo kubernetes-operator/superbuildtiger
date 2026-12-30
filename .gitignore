@@ -23,3 +23,8 @@ customer-data/
 
 # local runtime data: password file, sessions (never commit)
 var/
+
+# Claude Code local files
+.claude/settings.local.json
+.claude/scheduled_tasks.lock
+.claude/*.local.md

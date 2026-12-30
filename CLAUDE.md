@@ -1,7 +1,14 @@
-# SuperBuildTiger — Claude Code instructions
+# superbuildtiger
 
-Follow all invariants in `AGENTS.md`. This project is a **Playce Kube** Kubernetes + Add-on interactive Installer, not vanilla Kubernetes.
+@AGENTS.md
 
-Initial implementation task: `docs/prompts/CLAUDE_START.md` and `docs/12-dev-sprint-01.md`.
+공통 규칙: `/ai/CLAUDE.md`(자동 적용) · 현재 상태: [docs/STATUS.md](docs/STATUS.md)
 
-Development path on the user's server: `/ai/superbuildtiger`. Preserve UI baseline in `mockups/playce-installer-mockup-v0.8.html`, keep the initial milestones planning-only and non-destructive, and do not expose development APIs outside localhost without authentication/authorization.
+## 빠른 명령
+- 검증: `make test`
+- 표준 검사: `/ai/scripts/hub check superbuildtiger`
+
+## Claude 전용
+- 이 프로젝트는 **Playce Kube** Kubernetes + Add-on 대화형 설치 도구다(vanilla Kubernetes 아님).
+- 초기 구현 지시: `docs/prompts/CLAUDE_START.md`, `docs/12-dev-sprint-01.md`.
+- 개발 경로: `/ai/superbuildtiger`.
